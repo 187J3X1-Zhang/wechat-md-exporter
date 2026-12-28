@@ -105,7 +105,7 @@
 ### 源码运行
 
 ```powershell
-git clone https://github.com/<your-username>/wechat-md-exporter.git
+git clone https://github.com/187J3X1-Zhang/wechat-md-exporter.git
 cd wechat-md-exporter
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
