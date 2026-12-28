@@ -1,12 +1,29 @@
 """本地 Web UI HTTP API 与安全令牌校验单元测试。"""
 
 import json
+import os
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 
 from wechat_md_exporter.server import AppState, _locate_web_index, _make_handler
+
+
+def test_cli_help_under_cp1252():
+    """确保在英文 Windows 默认 cp1252 管道编码下输出中文帮助不报错。"""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252"
+    r = subprocess.run(
+        [sys.executable, "-m", "wechat_md_exporter", "--help"],
+        env=env,
+        capture_output=True,
+        timeout=15,
+    )
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    assert "WeChatMDExporter" in r.stdout.decode("utf-8", "replace")
 
 
 def _req(url, method="GET", token=None, body=None):
