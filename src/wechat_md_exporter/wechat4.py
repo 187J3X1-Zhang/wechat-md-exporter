@@ -1,0 +1,673 @@
+"""Windows 微信 4.x（Weixin.exe）本地数据库探测、密钥提取与会话读取模块。
+
+完全只读，不修改微信任何进程内存或原始数据库文件，不将明文密钥写入用户目录；
+解密后的临时 SQLite 数据库仅存放在系统临时目录，会话关闭时自动清理。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import glob
+import hashlib
+import os
+import re
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Tuple
+
+from .crypto import (
+    AES256CBCDecryptor,
+    PAGE_SZ,
+    decrypt_sqlcipher4_page,
+    verify_sqlcipher4_key,
+)
+
+WAL_HEADER_SZ = 32
+WAL_FRAME_SZ = 4120
+
+CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
+CONFIG_XOR_MASK = bytes.fromhex(
+    "d2c7442458020000004889442450488b"
+    "450048844c2448488944254048584c24"
+)
+HEX_LITERAL_RE = re.compile(rb"[xX]'([0-9a-fA-F]{64,192})'")
+
+SYSTEM_USERNAMES = {
+    "weixin",
+    "filehelper",
+    "fmessage",
+    "qmessage",
+    "qqmail",
+    "newsapp",
+    "mphelper",
+    "notifymessage",
+    "brandsessionholder",
+    "brandservicesessionholder",
+    "floatbottle",
+    "shakeapp",
+    "medianote",
+    "qbrowser",
+    "tmessage",
+    "lbsapp",
+    "weibo",
+    "qqsync",
+    "feedsapp",
+    "blogapp",
+    "masssendapp",
+    "voiceinputapp",
+    "linkedinplugin",
+    "facebookapp",
+    "qqfriend",
+    "officialaccounts",
+    "service_officialaccounts",
+}
+
+
+if sys.platform == "win32":
+    import ctypes.wintypes as wt
+
+    class _MBI(ctypes.Structure):
+        _fields_ = [
+            ("BaseAddress", ctypes.c_void_p),
+            ("AllocationBase", ctypes.c_void_p),
+            ("AllocationProtect", wt.DWORD),
+            ("__align1", wt.DWORD),
+            ("RegionSize", ctypes.c_size_t),
+            ("State", wt.DWORD),
+            ("Protect", wt.DWORD),
+            ("Type", wt.DWORD),
+            ("__align2", wt.DWORD),
+        ]
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.OpenProcess.restype = wt.HANDLE
+    _k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    _k32.VirtualQueryEx.argtypes = [
+        wt.HANDLE, ctypes.c_void_p, ctypes.POINTER(_MBI), ctypes.c_size_t,
+    ]
+    _k32.VirtualQueryEx.restype = ctypes.c_size_t
+    _k32.ReadProcessMemory.argtypes = [
+        wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _k32.ReadProcessMemory.restype = wt.BOOL
+    _k32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+@dataclass
+class ChatSummary:
+    username: str
+    md5: str
+    display_name: str
+    remark: str
+    nick_name: str
+    category: str  # private | group | openim | system
+    message_count: int
+    first_ts: int
+    last_ts: int
+    first_date: str
+    last_date: str
+
+    def to_dict(self) -> dict:
+        return {
+            "username": self.username,
+            "md5": self.md5,
+            "display_name": self.display_name,
+            "remark": self.remark,
+            "nick_name": self.nick_name,
+            "category": self.category,
+            "message_count": self.message_count,
+            "first_ts": self.first_ts,
+            "last_ts": self.last_ts,
+            "first_date": self.first_date,
+            "last_date": self.last_date,
+        }
+
+
+def classify_username(username: str) -> str:
+    if not username:
+        return "system"
+    if username.endswith("@chatroom"):
+        return "group"
+    if "@openim" in username:
+        return "openim"
+    if username.startswith("gh_") or username in SYSTEM_USERNAMES:
+        return "system"
+    return "private"
+
+
+def find_weixin_pids() -> List[int]:
+    if sys.platform != "win32":
+        return []
+    r = subprocess.run(
+        ["tasklist", "/FI", "IMAGENAME eq Weixin.exe", "/FO", "CSV", "/NH"],
+        capture_output=True, text=True, encoding="gbk", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    pids: List[int] = []
+    for line in (r.stdout or "").strip().splitlines():
+        parts = line.strip('"').split('","')
+        if len(parts) >= 2 and parts[1].isdigit():
+            pids.append(int(parts[1]))
+    return pids
+
+
+def detect_db_storages() -> List[dict]:
+    """扫描本机所有微信 4.x 账号数据库目录，按最近活跃时间降序返回。"""
+    appdata = os.environ.get("APPDATA", "")
+    config_dir = os.path.join(appdata, "Tencent", "xwechat", "config")
+    roots: List[str] = []
+    if os.path.isdir(config_dir):
+        for ini in glob.glob(os.path.join(config_dir, "*.ini")):
+            for enc in ("utf-8", "gbk"):
+                try:
+                    with open(ini, "r", encoding=enc) as f:
+                        val = f.read(1024).strip()
+                    if val and os.path.isdir(val) and val not in roots:
+                        roots.append(val)
+                    break
+                except UnicodeDecodeError:
+                    continue
+    for fallback in (
+        os.path.expanduser("~"),
+        os.path.join(os.path.expanduser("~"), "Documents"),
+    ):
+        if os.path.isdir(fallback) and fallback not in roots:
+            roots.append(fallback)
+
+    found: List[dict] = []
+    seen = set()
+    for root in roots:
+        for db_dir in glob.glob(os.path.join(root, "xwechat_files", "*", "db_storage")):
+            norm = os.path.normcase(os.path.abspath(db_dir))
+            if norm in seen or not os.path.isdir(db_dir):
+                continue
+            seen.add(norm)
+            acct = os.path.basename(os.path.dirname(db_dir))
+            recent = max(
+                (
+                    os.path.getmtime(os.path.join(r, fn))
+                    for r, _, fns in os.walk(db_dir)
+                    for fn in fns
+                    if fn.endswith(".db")
+                ),
+                default=0.0,
+            )
+            found.append({
+                "db_dir": os.path.abspath(db_dir),
+                "account": acct,
+                "wxid": re.sub(r"_\w{4}$", "", acct),
+                "mtime": recent,
+            })
+    found.sort(key=lambda x: x["mtime"], reverse=True)
+    return found
+
+
+def auto_detect_db_storage() -> Tuple[str, str]:
+    items = detect_db_storages()
+    if not items:
+        raise RuntimeError(
+            "未自动检测到微信 4.x 数据库目录（xwechat_files/*/db_storage），请手动指定 db_storage 路径。"
+        )
+    return items[0]["db_dir"], items[0]["account"]
+
+
+def extract_db_keys(db_dir: str, rel_paths: List[str]) -> Dict[str, bytes]:
+    """从运行中的 Weixin.exe 进程只读扫描 WCDB Config.Cipher 对象获取各库独立密钥。"""
+    if sys.platform != "win32":
+        raise RuntimeError("当前实时解密功能仅支持 Windows 平台微信 4.x（Weixin.exe）。")
+
+    db_page1: Dict[str, bytes] = {}
+    for rel in rel_paths:
+        p = os.path.join(db_dir, rel)
+        with open(p, "rb") as f:
+            p1 = f.read(PAGE_SZ)
+        if len(p1) == PAGE_SZ:
+            db_page1[rel] = p1
+
+    pids = find_weixin_pids()
+    if not pids:
+        raise RuntimeError("未检测到正在运行的微信 4.x（Weixin.exe），请先登录电脑版微信后重试。")
+
+    keys: Dict[str, bytes] = {}
+    tested = set()
+    open_failed = 0
+
+    for pid in pids:
+        if len(keys) == len(db_page1):
+            break
+        h = _k32.OpenProcess(0x0410, False, pid)
+        if not h:
+            open_failed += 1
+            continue
+        try:
+            def read_mem(addr: int, sz: int) -> Optional[bytes]:
+                buf = ctypes.create_string_buffer(sz)
+                n = ctypes.c_size_t(0)
+                if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, sz, ctypes.byref(n)) and n.value:
+                    return buf.raw[:n.value]
+                return None
+
+            regions: List[Tuple[int, int]] = []
+            addr = 0
+            while True:
+                mbi = _MBI()
+                if not _k32.VirtualQueryEx(h, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                    break
+                if (
+                    mbi.State == 0x1000
+                    and ((mbi.Protect & 0xFF) & 0xE6)
+                    and not (mbi.Protect & 0x100)
+                    and 0 < mbi.RegionSize < 500 * 1024 * 1024
+                ):
+                    regions.append((mbi.BaseAddress or 0, mbi.RegionSize))
+                nxt = (mbi.BaseAddress or 0) + mbi.RegionSize
+                if nxt <= addr:
+                    break
+                addr = nxt
+
+            needles: List[int] = []
+            for base_a, sz in regions:
+                data = read_mem(base_a, sz)
+                if not data:
+                    continue
+                pos = data.find(CONFIG_CIPHER_NAME)
+                while pos >= 0:
+                    needles.append(base_a + pos)
+                    pos = data.find(CONFIG_CIPHER_NAME, pos + 1)
+
+            pairs = [
+                struct.pack("<Q", a) + struct.pack("<Q", len(CONFIG_CIPHER_NAME))
+                for a in needles
+            ]
+
+            for base_a, sz in regions:
+                if len(keys) == len(db_page1):
+                    break
+                data = read_mem(base_a, sz)
+                if not data:
+                    continue
+                for pair in pairs:
+                    pos = data.find(pair)
+                    while pos >= 0:
+                        qaddr = base_a + pos
+                        node = read_mem(qaddr - 0x10, 0x50)
+                        if node and len(node) >= 0x40:
+                            cfg_ptr = struct.unpack_from("<Q", node, 0x28)[0]
+                            if 0x10000 <= cfg_ptr < 0x800000000000:
+                                obj = read_mem(cfg_ptr + 0x88, 0x28)
+                                if obj and len(obj) >= 0x18:
+                                    dptr = struct.unpack_from("<Q", obj, 0x8)[0]
+                                    dlen = struct.unpack_from("<Q", obj, 0x10)[0]
+                                    if 0 < dlen <= 1024 and 0x10000 <= dptr < 0x800000000000:
+                                        blob = read_mem(dptr, int(dlen))
+                                        if blob and len(blob) == dlen:
+                                            decoded = bytes(
+                                                v ^ CONFIG_XOR_MASK[i % len(CONFIG_XOR_MASK)]
+                                                for i, v in enumerate(blob)
+                                            )
+                                            for m in HEX_LITERAL_RE.finditer(decoded):
+                                                run = m.group(1).decode("ascii").lower()
+                                                cand = bytes.fromhex(run[:64])
+                                                if cand in tested:
+                                                    continue
+                                                tested.add(cand)
+                                                explicit = bytes.fromhex(run[64:96]) if len(run) >= 96 else None
+                                                for rel, p1 in db_page1.items():
+                                                    if rel in keys:
+                                                        continue
+                                                    if verify_sqlcipher4_key(cand, p1):
+                                                        keys[rel] = cand
+                                                        break
+                                                    if explicit and verify_sqlcipher4_key(cand, p1, salt=explicit):
+                                                        keys[rel] = cand + explicit
+                                                        break
+                        pos = data.find(pair, pos + 1)
+        finally:
+            _k32.CloseHandle(h)
+
+    missing = [r for r in db_page1 if r not in keys]
+    if missing:
+        hint = (
+            "（检测到微信进程拒绝只读访问，如微信以管理员身份运行，请同样以管理员身份启动本工具）"
+            if open_failed
+            else "（请确认微信已处于登录状态且选择了正确的账号目录）"
+        )
+        raise RuntimeError(f"未能提取全部数据库密钥（缺失：{', '.join(missing)}）{hint}")
+    return keys
+
+
+def quick_check_sqlite(path: str) -> bool:
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        finally:
+            conn.close()
+        saw_ok = False
+        for r in rows:
+            for line in str(r[0]).splitlines():
+                line = line.strip()
+                if not line or line.startswith("*** in database main ***"):
+                    continue
+                if line == "ok" or re.match(r"^Page \d+(?::| is) never used$", line):
+                    saw_ok = True
+                    continue
+                return False
+        return saw_ok
+    except sqlite3.Error:
+        return False
+
+
+def decrypt_db_with_wal(src: str, dst: str, key: bytes) -> int:
+    """解密单个 SQLCipher 4 数据库并自动合并已提交 WAL 帧，返回合并帧数。"""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    wal = src + "-wal"
+    raw_key = key[:32]
+    plaintext_header = len(key) == 48
+
+    for _attempt in range(1, 4):
+        sz = os.path.getsize(src)
+        pages = (sz + PAGE_SZ - 1) // PAGE_SZ
+        with AES256CBCDecryptor(raw_key) as dec:
+            with open(src, "rb") as fin, open(dst, "wb") as fout:
+                for pgno in range(1, pages + 1):
+                    page = fin.read(PAGE_SZ)
+                    if not page:
+                        break
+                    if len(page) < PAGE_SZ:
+                        page += b"\x00" * (PAGE_SZ - len(page))
+                    fout.write(decrypt_sqlcipher4_page(dec, page, pgno, plaintext_header))
+
+            if not quick_check_sqlite(dst):
+                time.sleep(0.3)
+                continue
+
+            wal_applied = 0
+            if os.path.exists(wal) and os.path.getsize(wal) > WAL_HEADER_SZ:
+                merged_tmp = dst + ".walmerge"
+                shutil.copyfile(dst, merged_tmp)
+                try:
+                    with open(wal, "rb") as wf:
+                        whdr = wf.read(WAL_HEADER_SZ)
+                        wsalt = whdr[16:24]
+                        n = (os.path.getsize(wal) - WAL_HEADER_SZ) // WAL_FRAME_SZ
+                        last_commit = -1
+                        for i in range(n):
+                            wf.seek(WAL_HEADER_SZ + i * WAL_FRAME_SZ)
+                            fh = wf.read(24)
+                            if len(fh) < 24:
+                                break
+                            if fh[8:16] == wsalt and struct.unpack(">I", fh[4:8])[0]:
+                                last_commit = i
+                        if last_commit >= 0:
+                            with open(merged_tmp, "r+b") as out:
+                                max_pgno = 0
+                                for i in range(last_commit + 1):
+                                    wf.seek(WAL_HEADER_SZ + i * WAL_FRAME_SZ)
+                                    fh = wf.read(24)
+                                    page = wf.read(PAGE_SZ)
+                                    if len(page) < PAGE_SZ or fh[8:16] != wsalt:
+                                        continue
+                                    pgno = struct.unpack(">I", fh[:4])[0]
+                                    pt = decrypt_sqlcipher4_page(dec, page, pgno, plaintext_header)
+                                    if pgno == 1:
+                                        if not plaintext_header and pt[:16] != b"SQLite format 3\x00":
+                                            continue
+                                    elif pt[0] not in (0, 2, 5, 10, 13):
+                                        continue
+                                    out.seek((pgno - 1) * PAGE_SZ)
+                                    out.write(pt)
+                                    max_pgno = max(max_pgno, pgno)
+                                    wal_applied += 1
+                                out.flush()
+                                db_pages = (os.path.getsize(merged_tmp) + PAGE_SZ - 1) // PAGE_SZ
+                                out.seek(0)
+                                p1 = out.read(PAGE_SZ)
+                                hdr_pages = struct.unpack(">I", p1[28:32])[0]
+                                new_pages = max(hdr_pages, max_pgno, db_pages)
+                                if new_pages != hdr_pages:
+                                    p1 = p1[:28] + struct.pack(">I", new_pages) + p1[32:]
+                                    out.seek(0)
+                                    out.write(p1)
+                    if wal_applied > 0 and quick_check_sqlite(merged_tmp):
+                        os.replace(merged_tmp, dst)
+                    else:
+                        wal_applied = 0
+                finally:
+                    if os.path.exists(merged_tmp):
+                        try:
+                            os.remove(merged_tmp)
+                        except OSError:
+                            pass
+            return wal_applied
+    raise RuntimeError(f"数据库解密校验失败（微信可能正在写入 checkpoint）：{src}")
+
+
+class WeChatDataSession:
+    """管理一次解密后的微信 4.x 只读快照会话，退出时自动清除全部临时文件。"""
+
+    def __init__(self, db_dir: Optional[str] = None) -> None:
+        if db_dir:
+            self.db_dir = os.path.abspath(db_dir)
+            self.account = os.path.basename(os.path.dirname(self.db_dir))
+        else:
+            self.db_dir, self.account = auto_detect_db_storage()
+        self.self_wxid = re.sub(r"_\w{4}$", "", self.account)
+        self.tmp_dir: Optional[str] = None
+        self.dec_paths: Dict[str, str] = {}
+        self.msg_rels: List[str] = []
+        self.contacts: Dict[str, dict] = {}
+        self.name_map: Dict[str, str] = {}
+        self.self_nick: str = "我"
+        self.md5_to_user: Dict[str, str] = {}
+        self.buckets: Dict[str, List[Tuple[str, str]]] = {}  # username -> [(rel, table)]
+        self.chats: Dict[str, ChatSummary] = {}
+        self.loaded_at: float = 0.0
+
+    def __enter__(self) -> "WeChatDataSession":
+        self.load()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.tmp_dir and os.path.exists(self.tmp_dir):
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+        self.tmp_dir = None
+        self.dec_paths.clear()
+
+    def load(self, progress_cb: Optional[Callable[[str], None]] = None) -> None:
+        """提取密钥、解密数据库到临时目录并建立全部会话摘要索引。"""
+        self.close()
+        if progress_cb:
+            progress_cb("正在扫描目标数据库文件...")
+
+        msg_dir = os.path.join(self.db_dir, "message")
+        if not os.path.isdir(msg_dir):
+            raise RuntimeError(f"无效的 db_storage 目录（缺少 message 子目录）：{self.db_dir}")
+
+        self.msg_rels = [
+            os.path.join("message", fn)
+            for fn in sorted(os.listdir(msg_dir))
+            if re.fullmatch(r"message_\d+\.db", fn)
+        ]
+        rel_paths = [
+            os.path.join("contact", "contact.db"),
+            os.path.join("session", "session.db"),
+            *self.msg_rels,
+        ]
+
+        if progress_cb:
+            progress_cb(f"正在从运行中的 Weixin.exe 提取 {len(rel_paths)} 个数据库密钥...")
+        keys = extract_db_keys(self.db_dir, rel_paths)
+
+        self.tmp_dir = tempfile.mkdtemp(prefix="wxmd_session_")
+        try:
+            for idx, rel in enumerate(rel_paths, 1):
+                if progress_cb:
+                    progress_cb(f"正在解密数据库 ({idx}/{len(rel_paths)}): {rel}")
+                src = os.path.join(self.db_dir, rel)
+                dst = os.path.join(self.tmp_dir, rel.replace(os.sep, "__"))
+                decrypt_db_with_wal(src, dst, keys[rel])
+                self.dec_paths[rel] = dst
+
+            if progress_cb:
+                progress_cb("正在索引联系人与会话列表...")
+            self._build_index()
+            self.loaded_at = time.time()
+        except Exception:
+            self.close()
+            raise
+
+    def _build_index(self) -> None:
+        import datetime
+
+        self.contacts.clear()
+        self.name_map.clear()
+        self.buckets.clear()
+        self.chats.clear()
+
+        c_conn = sqlite3.connect(
+            f"file:{self.dec_paths[os.path.join('contact', 'contact.db')]}?mode=ro", uri=True
+        )
+        c_conn.row_factory = sqlite3.Row
+        try:
+            for r in c_conn.execute("SELECT username, remark, nick_name, alias, local_type FROM contact"):
+                u = r["username"] or ""
+                if not u:
+                    continue
+                remark = (r["remark"] or "").strip()
+                nick = (r["nick_name"] or "").strip()
+                self.contacts[u] = {
+                    "remark": remark,
+                    "nick_name": nick,
+                    "alias": (r["alias"] or "").strip(),
+                    "local_type": r["local_type"],
+                }
+                self.name_map[u] = remark or nick or u
+        finally:
+            c_conn.close()
+
+        s_conn = sqlite3.connect(
+            f"file:{self.dec_paths[os.path.join('session', 'session.db')]}?mode=ro", uri=True
+        )
+        try:
+            sess_users = {r[0] for r in s_conn.execute("SELECT username FROM SessionTable") if r[0]}
+        finally:
+            s_conn.close()
+
+        self.self_nick = self.name_map.get(self.self_wxid, "我")
+        self.md5_to_user = {
+            hashlib.md5(u.encode("utf-8")).hexdigest(): u
+            for u in (set(self.contacts.keys()) | sess_users)
+            if u
+        }
+
+        stats_acc: Dict[str, List[int]] = {}  # username -> [count, min_ts, max_ts]
+        for rel in self.msg_rels:
+            mc = sqlite3.connect(f"file:{self.dec_paths[rel]}?mode=ro", uri=True)
+            try:
+                tabs = [
+                    r[0]
+                    for r in mc.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")
+                ]
+                for t in tabs:
+                    md5 = t[4:]
+                    u = self.md5_to_user.get(md5)
+                    if not u:
+                        continue
+                    cnt, mn, mx = mc.execute(
+                        f"SELECT COUNT(*), MIN(create_time), MAX(create_time) FROM {t}"
+                    ).fetchone()
+                    if not cnt:
+                        continue
+                    self.buckets.setdefault(u, []).append((rel, t))
+                    if u not in stats_acc:
+                        stats_acc[u] = [cnt, mn or 0, mx or 0]
+                    else:
+                        stats_acc[u][0] += cnt
+                        if mn and (stats_acc[u][1] == 0 or mn < stats_acc[u][1]):
+                            stats_acc[u][1] = mn
+                        if mx and mx > stats_acc[u][2]:
+                            stats_acc[u][2] = mx
+            finally:
+                mc.close()
+
+        def _fmt_d(ts: int) -> str:
+            if not ts or ts <= 0:
+                return ""
+            try:
+                return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+            except (OSError, OverflowError, ValueError):
+                return ""
+
+        for u, (cnt, mn, mx) in stats_acc.items():
+            cinfo = self.contacts.get(u, {})
+            disp = self.name_map.get(u, u) or u
+            self.chats[u] = ChatSummary(
+                username=u,
+                md5=hashlib.md5(u.encode("utf-8")).hexdigest(),
+                display_name=disp,
+                remark=cinfo.get("remark", ""),
+                nick_name=cinfo.get("nick_name", ""),
+                category=classify_username(u),
+                message_count=cnt,
+                first_ts=mn,
+                last_ts=mx,
+                first_date=_fmt_d(mn),
+                last_date=_fmt_d(mx),
+            )
+
+    def fetch_raw_messages(
+        self,
+        username: str,
+        since_ts: Optional[int] = None,
+        until_ts: Optional[int] = None,
+    ) -> List[tuple]:
+        """读取指定会话跨全部分片的原始消息行，按时间顺序排列。
+
+        返回列表元素为：(local_type, sender_wxid, create_time, message_content, compress_content)
+        """
+        shard_tables = self.buckets.get(username)
+        if not shard_tables:
+            return []
+
+        rows_with_key = []
+        for s_idx, (rel, table) in enumerate(shard_tables):
+            mc = sqlite3.connect(f"file:{self.dec_paths[rel]}?mode=ro", uri=True)
+            mc.text_factory = lambda b: b
+            try:
+                n2i = {
+                    int(rid): (u.decode("utf-8", "replace") if isinstance(u, bytes) else (u or ""))
+                    for rid, u in mc.execute("SELECT rowid, user_name FROM Name2Id")
+                }
+                sql = (
+                    f"SELECT local_id, local_type, real_sender_id, create_time, "
+                    f"message_content, compress_content, sort_seq FROM {table}"
+                )
+                conds = []
+                params = []
+                if since_ts is not None:
+                    conds.append("create_time >= ?")
+                    params.append(since_ts)
+                if until_ts is not None:
+                    conds.append("create_time <= ?")
+                    params.append(until_ts)
+                if conds:
+                    sql += " WHERE " + " AND ".join(conds)
+                for lid, ltype, rsid, ctime, content, comp, seq in mc.execute(sql, params):
+                    sender_wxid = n2i.get(int(rsid), "") if rsid else ""
+                    rows_with_key.append((seq, s_idx, lid, ltype, sender_wxid, ctime, content, comp))
+            finally:
+                mc.close()
+
+        rows_with_key.sort(key=lambda x: (x[0], x[1], x[2]))
+        return [(r[3], r[4], r[5], r[6], r[7]) for r in rows_with_key]

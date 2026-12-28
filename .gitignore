@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.venv/
+.venv-build/
+venv/
+env/
+
+# Build & Packaging
+build/
+dist/
+*.spec
+*.exe
+
+# Exported personal chat data & sensitive artifacts (NEVER COMMIT)
+wechat_exports/
+exports/
+output/
+out/
+私聊/
+群聊/
+INDEX.md
+微信聊天记录合并_*.md
+*.db
+*.db-wal
+*.db-shm
+*keys*.json
+*passphrase*.json
+*_压缩.md
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,433 @@
+"""微信 4.x 消息内容解码与结构化 XML 解析器。
+
+支持 zstd 解压以及微信 4.x 全部常见消息类型（文本、引用回复、图片、语音、视频、
+动画表情、文件、链接卡片、合并转发、笔记、转账、红包、拍一拍、接龙、位置、
+音视频通话、小程序、视频号、视频号直播、音乐、名片、系统与撤回提示等），
+确保导出的 Markdown 无原始 XML / 内联标签残留。
+"""
+
+from __future__ import annotations
+
+import html
+import re
+import xml.etree.ElementTree as ET
+from typing import Dict, Optional, Tuple
+
+try:
+    import zstandard
+    _ZSTD = zstandard.ZstdDecompressor()
+except ImportError:
+    _ZSTD = None
+
+_CTRL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_GROUP_PREFIX_RE = re.compile(r"^([a-zA-Z0-9_@.-]+):\n", re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+PAY_SUBTYPES = {
+    "1": "发起转账",
+    "3": "已收款",
+    "4": "已退还",
+    "5": "已收款",
+    "7": "已过期",
+    "8": "待收款",
+    "9": "已退还",
+}
+
+
+def decode_blob(raw) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        if raw[:4] == b"\x28\xb5\x2f\xfd" and _ZSTD is not None:
+            try:
+                return _ZSTD.decompress(raw, max_output_size=4_000_000).decode("utf-8", "replace")
+            except Exception:
+                pass
+        return raw.decode("utf-8", "replace")
+    return str(raw)
+
+
+def one_line(s: str, max_len: int = 0) -> str:
+    s = re.sub(r"\s+", " ", (s or "")).strip()
+    if max_len and len(s) > max_len:
+        return s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def strip_inline_tags(s: str) -> str:
+    """先 HTML 反转义再去标签，彻底清除二次转义的 <_wc_custom_link_...> 等内联标签。"""
+    s = html.unescape(s or "")
+    s = _HTML_TAG_RE.sub("", s)
+    return html.unescape(s)
+
+
+def _clean_xml_text(s: str) -> str:
+    s = _CTRL_XML_RE.sub("", s).strip()
+    for end_tag in ("</msg>", "</sysmsg>", "</voipmsg>"):
+        idx = s.rfind(end_tag)
+        if idx >= 0:
+            s = s[: idx + len(end_tag)]
+            break
+    return s
+
+
+def _parse_xml(s: str) -> Optional[ET.Element]:
+    cleaned = _clean_xml_text(s)
+    if not cleaned or not cleaned.startswith("<"):
+        return None
+    try:
+        return ET.fromstring(cleaned)
+    except ET.ParseError:
+        fixed = re.sub(r"&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)", "&amp;", cleaned)
+        try:
+            return ET.fromstring(fixed)
+        except ET.ParseError:
+            return None
+
+
+def _re_tag(s: str, tag: str) -> str:
+    m = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", s, re.DOTALL)
+    if not m:
+        return ""
+    val = m.group(1).strip()
+    if val.startswith("<![CDATA[") and val.endswith("]]>"):
+        val = val[9:-3]
+    return html.unescape(val).strip()
+
+
+def _human_size(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024 or unit == "GB":
+            return f"{val:.1f}{unit}" if unit != "B" else f"{int(val)}B"
+        val /= 1024.0
+    return ""
+
+
+def _resolve_pat_template(tpl: str, name_map: Dict[str, str], self_wxid: str) -> str:
+    def _sub(m):
+        uid = m.group(1)
+        if self_wxid and uid == self_wxid:
+            return "我"
+        return name_map.get(uid, uid)
+
+    out = re.sub(r"\$\{([^}]+)\}", _sub, tpl or "")
+    return one_line(strip_inline_tags(out))
+
+
+def _summarize_refer_content(
+    ref_type: str, ref_content: str, name_map: Dict[str, str], self_wxid: str
+) -> str:
+    ref_content = (ref_content or "").strip()
+    if not ref_content:
+        return ""
+    ref_content = _GROUP_PREFIX_RE.sub("", ref_content, count=1).strip()
+    if ref_type == "3":
+        return "[图片]"
+    if ref_type == "34":
+        return "[语音]"
+    if ref_type == "43":
+        return "[视频]"
+    if ref_type == "47":
+        return "[表情]"
+    if ref_type == "48":
+        return "[位置]"
+    if ref_content.startswith("<"):
+        root = _parse_xml(ref_content)
+        if root is not None:
+            title = (root.findtext(".//appmsg/title") or "").strip()
+            atype = (root.findtext(".//appmsg/type") or "").strip()
+            if atype == "6" and title:
+                return f"[文件: {one_line(title, 40)}]"
+            if atype == "19" and title:
+                return f"[合并转发: {one_line(title, 40)}]"
+            if atype in ("5", "4", "33", "36") and title:
+                return f"[链接: {one_line(title, 40)}]"
+            if title:
+                return one_line(title, 60)
+        title_re = _re_tag(ref_content, "title")
+        if title_re:
+            return one_line(title_re, 60)
+        return "[消息卡片]"
+    return one_line(ref_content, 60)
+
+
+def parse_message_content(
+    local_type: int,
+    raw_content,
+    raw_compress,
+    is_group: bool,
+    name_map: Dict[str, str],
+    self_wxid: str,
+) -> Tuple[str, str, Optional[str]]:
+    """解析单条微信消息，返回 (规范化文本, 分类标签, 群聊前缀 sender_wxid 或 None)。
+
+    分类标签：
+      - "text"   普通文本 / 引用回复 / 接龙 / 文本卡片
+      - "media"  纯占位媒体（图片/表情/语音/视频），同块连发时可折叠为 ×N
+      - "card"   结构化卡片（文件/链接/合并转发/转账/红包/位置/通话/小程序/视频号/名片/笔记）
+      - "system" 系统提示 / 撤回 / 拍一拍
+    """
+    text = decode_blob(raw_content)
+    if not text.strip() and raw_compress:
+        text = decode_blob(raw_compress)
+
+    prefix_sender: Optional[str] = None
+    if is_group and text:
+        m = _GROUP_PREFIX_RE.match(text)
+        if m:
+            prefix_sender = m.group(1)
+            text = text[m.end():]
+
+    low = local_type & 0xFFFFFFFF
+    high = local_type >> 32
+
+    if local_type == 1:
+        cleaned = _CTRL_XML_RE.sub("", text).strip()
+        return (cleaned if cleaned else "[空消息]"), "text", prefix_sender
+
+    if low == 3:
+        return "[图片]", "media", prefix_sender
+
+    if low == 34:
+        root = _parse_xml(text)
+        ms = 0
+        if root is not None:
+            vm = root.find(".//voicemsg")
+            if vm is not None:
+                try:
+                    ms = int(vm.attrib.get("voicelength", "0"))
+                except ValueError:
+                    ms = 0
+        if ms > 0:
+            sec = max(1, round(ms / 1000))
+            return f'[语音 {sec}"]', "media", prefix_sender
+        return "[语音]", "media", prefix_sender
+
+    if low in (42, 66):
+        root = _parse_xml(text)
+        nick = root.attrib.get("nickname", "") if root is not None else ""
+        if not nick:
+            m = re.search(r'nickname="([^"]+)"', text)
+            nick = html.unescape(m.group(1)) if m else ""
+        label = "企业微信名片" if low == 66 else "名片"
+        return (f"[{label}: {one_line(nick, 40)}]" if nick else f"[{label}]"), "card", prefix_sender
+
+    if low == 43:
+        root = _parse_xml(text)
+        sec = 0
+        if root is not None:
+            vm = root.find(".//videomsg")
+            if vm is not None:
+                try:
+                    sec = int(vm.attrib.get("playlength", "0"))
+                except ValueError:
+                    sec = 0
+        return (f'[视频 {sec}"]' if sec > 0 else "[视频]"), "media", prefix_sender
+
+    if low in (47, 11000):
+        return "[表情]", "media", prefix_sender
+
+    if low == 48:
+        root = _parse_xml(text)
+        poiname = label = ""
+        if root is not None:
+            loc = root.find(".//location")
+            if loc is not None:
+                poiname = (loc.attrib.get("poiname") or "").strip()
+                label = (loc.attrib.get("label") or "").strip()
+        if poiname and label and poiname != label:
+            return f"[位置: {one_line(poiname, 40)} ({one_line(label, 50)})]", "card", prefix_sender
+        desc = poiname or label
+        return (f"[位置: {one_line(desc, 60)}]" if desc else "[位置]"), "card", prefix_sender
+
+    if low == 50:
+        root = _parse_xml(text)
+        msg_txt = ""
+        if root is not None:
+            msg_txt = (root.findtext(".//VoIPBubbleMsg/msg") or "").strip()
+        if not msg_txt:
+            msg_txt = _re_tag(text, "msg")
+        return (f"[音视频通话: {one_line(msg_txt, 40)}]" if msg_txt else "[音视频通话]"), "card", prefix_sender
+
+    if low in (10000, 10002):
+        s = _CTRL_XML_RE.sub("", text).strip()
+        if s.startswith("<"):
+            root = _parse_xml(s)
+            if root is not None:
+                stype = root.attrib.get("type", "")
+                if stype == "revokemsg":
+                    rep = (
+                        root.findtext(".//revokemsg/replacemsg")
+                        or root.findtext(".//revokemsg/content")
+                        or ""
+                    ).strip()
+                    rep = one_line(strip_inline_tags(rep))
+                    return (f"[系统] {rep}" if rep else "[系统] 撤回了一条消息"), "system", prefix_sender
+                if stype == "pat":
+                    tpl = (
+                        root.findtext(".//pat/template")
+                        or root.findtext(".//template")
+                        or ""
+                    ).strip()
+                    if tpl:
+                        return f"[拍一拍] {_resolve_pat_template(tpl, name_map, self_wxid)}", "system", prefix_sender
+                joined = one_line(
+                    strip_inline_tags(" ".join(t.strip() for t in root.itertext() if t and t.strip())),
+                    160,
+                )
+                if joined:
+                    return f"[系统] {joined}", "system", prefix_sender
+        plain = one_line(strip_inline_tags(s), 160)
+        return (f"[系统] {plain}" if plain else "[系统消息]"), "system", prefix_sender
+
+    if low == 49:
+        root = _parse_xml(text)
+        title = des = url = src_name = ""
+        atype = str(high) if high else ""
+        if root is not None:
+            title = (root.findtext(".//appmsg/title") or "").strip()
+            des = (root.findtext(".//appmsg/des") or "").strip()
+            url = (root.findtext(".//appmsg/url") or "").strip()
+            xml_type = (root.findtext(".//appmsg/type") or "").strip()
+            if not atype and xml_type:
+                atype = xml_type
+            src_name = (
+                root.findtext(".//appmsg/sourcedisplayname")
+                or root.findtext(".//appinfo/appname")
+                or ""
+            ).strip()
+        else:
+            title = _re_tag(text, "title")
+            des = _re_tag(text, "des")
+            url = _re_tag(text, "url")
+            src_name = _re_tag(text, "sourcedisplayname")
+
+        if atype == "57" or high == 57:
+            ref_name = ref_type = ref_content = ""
+            if root is not None:
+                rm = root.find(".//appmsg/refermsg")
+                if rm is not None:
+                    ref_name = (rm.findtext("displayname") or "").strip()
+                    ref_type = (rm.findtext("type") or "").strip()
+                    ref_content = (rm.findtext("content") or "").strip()
+            else:
+                ref_name = _re_tag(text, "displayname")
+                ref_content = _re_tag(text, "content")
+            ref_summary = _summarize_refer_content(ref_type, ref_content, name_map, self_wxid)
+            reply = title or ""
+            if ref_name and ref_summary:
+                quote = f"「引用 {one_line(ref_name, 16)}: {ref_summary}」"
+            elif ref_summary:
+                quote = f"「引用: {ref_summary}」"
+            else:
+                quote = "「引用消息」"
+            return (f"{quote} {reply}" if reply else quote), "text", prefix_sender
+
+        if atype == "6" or high == 6:
+            totallen = 0
+            if root is not None:
+                tl = (root.findtext(".//appmsg/appattach/totallen") or "").strip()
+                if tl.isdigit():
+                    totallen = int(tl)
+            sz_str = _human_size(totallen)
+            fname = one_line(title, 80) or "未命名文件"
+            return (f"[文件: {fname} ({sz_str})]" if sz_str else f"[文件: {fname}]"), "card", prefix_sender
+
+        if atype == "19" or high == 19:
+            t_str = one_line(title, 60) or "聊天记录"
+            des_lines = [one_line(ln, 60) for ln in des.splitlines() if ln.strip()][:3]
+            if des_lines:
+                return f"[合并转发: {t_str}] {' / '.join(des_lines)}", "card", prefix_sender
+            return f"[合并转发: {t_str}]", "card", prefix_sender
+
+        if atype == "24" or high == 24:
+            summary = one_line(title or des, 100)
+            return (f"[笔记: {summary}]" if summary else "[笔记]"), "card", prefix_sender
+
+        if atype == "2000" or high == 2000:
+            feedesc = sub = ""
+            if root is not None:
+                feedesc = (root.findtext(".//wcpayinfo/feedesc") or "").strip()
+                sub = (root.findtext(".//wcpayinfo/paysubtype") or "").strip()
+            parts = [p for p in (feedesc, PAY_SUBTYPES.get(sub, "")) if p]
+            return (f"[转账: {' '.join(parts)}]" if parts else "[转账]"), "card", prefix_sender
+
+        if atype == "2001" or high == 2001:
+            wish = ""
+            if root is not None:
+                wish = (
+                    root.findtext(".//wcpayinfo/sendertitle")
+                    or root.findtext(".//wcpayinfo/receivertitle")
+                    or title
+                ).strip()
+            wish = one_line(wish, 40)
+            return (f"[红包: {wish}]" if wish else "[红包]"), "card", prefix_sender
+
+        if atype == "62" or high == 62:
+            tpl = (root.findtext(".//patinfo/template") or "").strip() if root is not None else ""
+            if tpl:
+                return f"[拍一拍] {_resolve_pat_template(tpl, name_map, self_wxid)}", "system", prefix_sender
+            return (f"[拍一拍] {one_line(title, 80)}" if title else "[拍一拍]"), "system", prefix_sender
+
+        if atype == "53" or high == 53:
+            body = title.strip() if title else one_line(des, 120)
+            return (f"[接龙]\n{body}" if "\n" in body else f"[接龙] {body}"), "text", prefix_sender
+
+        if atype in ("33", "36") or high in (33, 36):
+            parts = [p for p in (one_line(src_name, 24), one_line(title, 60)) if p]
+            return (f"[小程序: {' - '.join(parts)}]" if parts else "[小程序]"), "card", prefix_sender
+
+        if atype == "51" or high == 51:
+            author = desc = ""
+            if root is not None:
+                author = (root.findtext(".//finderFeed/nickname") or "").strip()
+                desc = (root.findtext(".//finderFeed/desc") or "").strip()
+            parts = [p for p in (one_line(author, 24), one_line(desc or title, 60)) if p]
+            return (f"[视频号: {' - '.join(parts)}]" if parts else "[视频号]"), "card", prefix_sender
+
+        if atype == "63" or high == 63:
+            author = desc = ""
+            if root is not None:
+                author = (root.findtext(".//finderLive/nickname") or "").strip()
+                desc = (root.findtext(".//finderLive/desc") or "").strip()
+            parts = [p for p in (one_line(author, 24), one_line(desc or title, 60)) if p]
+            return (f"[视频号直播: {' - '.join(parts)}]" if parts else "[视频号直播]"), "card", prefix_sender
+
+        if atype in ("92", "3") or high in (92, 3):
+            parts = [p for p in (one_line(title, 50), one_line(des, 30)) if p]
+            return (f"[音乐: {' - '.join(parts)}]" if parts else "[音乐]"), "card", prefix_sender
+
+        if atype == "8" or high == 8:
+            return "[表情]", "media", prefix_sender
+
+        if atype == "17" or high == 17:
+            return f"[位置共享: {one_line(title, 50)}]" if title else "[位置共享]", "card", prefix_sender
+
+        if atype in ("5", "4") or high in (5, 4):
+            t_str = (one_line(title, 80) or "网页链接").replace("[", "【").replace("]", "】")
+            if url.startswith(("http://", "https://")) and len(url) <= 220:
+                safe_url = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+                return f"[链接: {t_str}]({safe_url})", "card", prefix_sender
+            if url.startswith(("http://", "https://")):
+                short_url = url.split("?", 1)[0].replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+                if len(short_url) <= 120:
+                    return f"[链接: {t_str}]({short_url})", "card", prefix_sender
+            return f"[链接: {t_str}]", "card", prefix_sender
+
+        if atype == "1" or high == 1:
+            if title:
+                return title.strip(), "text", prefix_sender
+
+        fallback = one_line(title or des, 80)
+        return (f"[卡片: {fallback}]" if fallback else f"[应用消息 type={atype or low}]"), "card", prefix_sender
+
+    if text.strip().startswith("<"):
+        t_re = _re_tag(text, "title")
+        if t_re:
+            return f"[消息: {one_line(t_re, 80)}]", "card", prefix_sender
+        return f"[特殊消息 type={low}]", "card", prefix_sender
+    plain = one_line(_CTRL_XML_RE.sub("", text), 120)
+    return (plain if plain else f"[特殊消息 type={low}]"), "text", prefix_sender

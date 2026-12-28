@@ -1,0 +1,50 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies & test
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install -e .
+          pytest -v
+      - name: Build single-file exe
+        run: |
+          pyinstaller --noconfirm --clean --onefile --console `
+            --name "WeChatMDExporter" `
+            --paths "src" `
+            --add-data "src\wechat_md_exporter\web\index.html;wechat_md_exporter\web" `
+            --hidden-import "tkinter" `
+            --hidden-import "tkinter.filedialog" `
+            run.py
+      - name: Smoke test exe
+        run: |
+          .\dist\WeChatMDExporter.exe --version
+          .\dist\WeChatMDExporter.exe --help
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WeChatMDExporter-windows-x64
+          path: dist/WeChatMDExporter.exe
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/WeChatMDExporter.exe
+          generate_release_notes: true
