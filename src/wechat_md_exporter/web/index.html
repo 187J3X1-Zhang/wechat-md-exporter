@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>WeChat MD Exporter — 微信聊天记录导出与智能压缩</title>
+<title>WeChat MD Exporter — 微信 4.x 聊天记录与多模态语音导出</title>
 <style>
   :root {
     --bg: #f4f6f9;
@@ -65,6 +65,11 @@
     font-weight: 800;
     box-shadow: 0 2px 6px rgba(7, 193, 96, 0.35);
   }
+  .brand-sub {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted);
+  }
   .ver-badge {
     font-size: 11px;
     font-weight: 600;
@@ -72,29 +77,6 @@
     color: var(--muted);
     padding: 2px 7px;
     border-radius: 99px;
-  }
-  .nav-tabs {
-    display: flex;
-    background: #eef1f6;
-    padding: 4px;
-    border-radius: 10px;
-    gap: 4px;
-  }
-  .nav-tab {
-    border: none;
-    background: transparent;
-    padding: 6px 16px;
-    border-radius: 7px;
-    font-size: 13.5px;
-    font-weight: 600;
-    color: var(--muted);
-    cursor: pointer;
-    transition: all 0.15s;
-  }
-  .nav-tab.active {
-    background: #fff;
-    color: var(--text);
-    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
   }
   .top-actions {
     display: flex;
@@ -152,7 +134,7 @@
   }
   .grid-main {
     display: grid;
-    grid-template-columns: minmax(0, 1.55fr) minmax(350px, 0.95fr);
+    grid-template-columns: minmax(0, 1.5fr) minmax(370px, 1fr);
     gap: 18px;
     align-items: start;
   }
@@ -245,7 +227,7 @@
   .bulk-btns { display: flex; flex-wrap: wrap; gap: 6px; }
 
   .chat-list-wrap {
-    max-height: calc(100vh - 330px);
+    max-height: calc(100vh - 320px);
     min-height: 360px;
     overflow-y: auto;
     border: 1px solid var(--border);
@@ -302,7 +284,7 @@
   .date-span { font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 
   .sticky-panel { position: sticky; top: 72px; }
-  .form-section { margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px dashed var(--border); }
+  .form-section { margin-bottom: 15px; padding-bottom: 13px; border-bottom: 1px dashed var(--border); }
   .form-section:last-child { margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
   .sec-label { font-size: 12.5px; font-weight: 700; color: var(--text); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
   .sec-hint { font-weight: 400; color: var(--muted); font-size: 11.5px; }
@@ -326,7 +308,7 @@
   .mode-card {
     border: 1px solid var(--border);
     border-radius: 9px;
-    padding: 9px 11px;
+    padding: 8px 11px;
     cursor: pointer;
     transition: all 0.15s;
   }
@@ -334,8 +316,37 @@
   .mode-card-hd { font-weight: 700; font-size: 13px; display: flex; justify-content: space-between; }
   .mode-card-desc { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 
+  .media-box {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    background: #fafcff;
+  }
+  .media-sub {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .planned-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 9px;
+  }
+  .planned-pill {
+    font-size: 11px;
+    color: #94a3b8;
+    background: #f1f5f9;
+    border: 1px dashed #cbd5e1;
+    padding: 2px 8px;
+    border-radius: 6px;
+  }
+
   .inline-row { display: flex; gap: 8px; align-items: center; }
-  .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; margin-top: 7px; }
+  .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; margin-top: 6px; }
   .checkbox-row input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
 
   .progress-box {
@@ -386,7 +397,6 @@
     margin-bottom: 12px;
   }
   .alert-err { background: var(--danger-soft); border: 1px solid #fecaca; color: #991b1b; }
-  .alert-warn { background: var(--warn-soft); border: 1px solid #fde68a; color: #92400e; }
 
   /* 预览弹窗 */
   .modal-backdrop {
@@ -453,29 +463,17 @@
   .md-rendered ul { margin: 4px 0 10px; padding-left: 20px; }
   .md-rendered li { margin: 2px 0; }
   .md-rendered p { margin: 6px 0; }
+  .md-rendered .media-chip {
+    display: inline-block;
+    background: var(--blue-soft);
+    color: var(--blue);
+    border: 1px solid #bfdbfe;
+    padding: 0 6px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
 
-  /* 旧版 MD 压缩页 */
-  .dropzone {
-    border: 2px dashed #cbd5e1;
-    border-radius: 12px;
-    padding: 28px 20px;
-    text-align: center;
-    background: #f8fafc;
-    transition: all 0.15s;
-    cursor: pointer;
-  }
-  .dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); }
-  .file-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 9px 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    margin-top: 8px;
-    background: #fff;
-  }
   .hidden { display: none !important; }
   .empty-state {
     padding: 56px 20px;
@@ -490,11 +488,8 @@
     <div class="brand-logo">W</div>
     <span>WeChat MD Exporter</span>
     <span class="ver-badge">v__APP_VERSION__</span>
+    <span class="brand-sub">微信 4.x 本地离线导出 · 多模态语音解码</span>
   </div>
-  <nav class="nav-tabs">
-    <button class="nav-tab active" data-tab="wechat" onclick="switchTab('wechat')">微信 4.x 会话导出</button>
-    <button class="nav-tab" data-tab="legacy" onclick="switchTab('legacy')">旧版 Markdown 压缩</button>
-  </nav>
   <div class="top-actions">
     <span id="statusPill" class="status-pill"><span class="dot"></span><span id="statusText">检测中…</span></span>
     <button class="btn btn-sm" onclick="connectWeChat(true)" id="btnReconnect">刷新数据</button>
@@ -503,257 +498,198 @@
 </header>
 
 <main class="container">
-  <!-- TAB 1: WECHAT 4.X EXPORT -->
-  <section id="tab-wechat">
-    <div id="errorBanner" class="alert alert-err hidden"></div>
+  <div id="errorBanner" class="alert alert-err hidden"></div>
 
-    <div class="card conn-banner">
-      <div class="conn-meta" id="connMeta">
-        <span>等待连接本机微信 4.x（Weixin.exe）本地数据库…</span>
+  <div class="card conn-banner">
+    <div class="conn-meta" id="connMeta">
+      <span>等待连接本机微信 4.x（Weixin.exe）本地数据库…</span>
+    </div>
+    <div class="inline-row">
+      <input id="dbDirInput" class="input" style="width: 320px;" placeholder="自动检测 db_storage 目录（可手动指定）">
+      <button class="btn btn-sm" onclick="browseDbDir()">浏览…</button>
+      <button class="btn btn-sm btn-primary" onclick="connectWeChat(false)" id="btnConnect">连接微信</button>
+    </div>
+  </div>
+
+  <div class="grid-main">
+    <!-- 左侧：会话选择列表 -->
+    <div class="card">
+      <div class="card-hd">
+        <h2 class="card-title">选择要导出的会话</h2>
+        <span id="selectedBadge" class="status-pill ok">已选 0 个会话</span>
       </div>
-      <div class="inline-row">
-        <input id="dbDirInput" class="input" style="width: 320px;" placeholder="自动检测 db_storage 目录（可手动指定）">
-        <button class="btn btn-sm" onclick="browseDbDir()">浏览…</button>
-        <button class="btn btn-sm btn-primary" onclick="connectWeChat(false)" id="btnConnect">连接微信</button>
+      <div class="card-bd">
+        <div class="toolbar">
+          <input id="searchInput" class="input search-input" placeholder="搜索备注名、昵称或微信号…" oninput="renderChatTable()">
+          <select id="sortSelect" onchange="renderChatTable()">
+            <option value="count">按消息数降序</option>
+            <option value="recent">按最近活跃降序</option>
+            <option value="name">按名称排序</option>
+          </select>
+        </div>
+
+        <div class="pills" id="catPills">
+          <button class="pill active" data-cat="all" onclick="setCategory('all')">全部 <span id="cnt-all">0</span></button>
+          <button class="pill" data-cat="private" onclick="setCategory('private')">私聊 <span id="cnt-private">0</span></button>
+          <button class="pill" data-cat="group" onclick="setCategory('group')">群聊 <span id="cnt-group">0</span></button>
+          <button class="pill" data-cat="openim" onclick="setCategory('openim')">企业微信 <span id="cnt-openim">0</span></button>
+          <button class="pill" data-cat="system" onclick="setCategory('system')">系统/助手 <span id="cnt-system">0</span></button>
+        </div>
+
+        <div class="bulk-bar">
+          <span id="filterSummary">显示 0 个会话</span>
+          <div class="bulk-btns">
+            <button class="btn btn-sm" onclick="selectVisible(true)">全选当前</button>
+            <button class="btn btn-sm" onclick="invertVisible()">反选</button>
+            <button class="btn btn-sm" onclick="selectByMinMsgs(100)">仅选 ≥100 条</button>
+            <button class="btn btn-sm" onclick="clearSelection()">清空已选</button>
+          </div>
+        </div>
+
+        <div class="chat-list-wrap">
+          <table class="chat-tbl">
+            <thead>
+              <tr>
+                <th style="width: 34px;"><input type="checkbox" id="chkAll" onchange="selectVisible(this.checked)"></th>
+                <th>会话名称</th>
+                <th style="width: 74px;">类型</th>
+                <th style="width: 78px; text-align:right;">消息数</th>
+                <th style="width: 162px;">时间跨度</th>
+                <th style="width: 68px; text-align:center;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="chatTableBody">
+              <tr><td colspan="6"><div class="empty-state">正在连接微信数据库，请稍候…</div></td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 
-    <div class="grid-main">
-      <!-- 左侧：会话选择列表 -->
-      <div class="card">
-        <div class="card-hd">
-          <h2 class="card-title">选择要导出的会话</h2>
-          <span id="selectedBadge" class="status-pill ok">已选 0 个会话</span>
-        </div>
-        <div class="card-bd">
-          <div class="toolbar">
-            <input id="searchInput" class="input search-input" placeholder="搜索备注名、昵称或微信号…" oninput="renderChatTable()">
-            <select id="sortSelect" onchange="renderChatTable()">
-              <option value="count">按消息数降序</option>
-              <option value="recent">按最近活跃降序</option>
-              <option value="name">按名称排序</option>
-            </select>
-          </div>
-
-          <div class="pills" id="catPills">
-            <button class="pill active" data-cat="all" onclick="setCategory('all')">全部 <span id="cnt-all">0</span></button>
-            <button class="pill" data-cat="private" onclick="setCategory('private')">私聊 <span id="cnt-private">0</span></button>
-            <button class="pill" data-cat="group" onclick="setCategory('group')">群聊 <span id="cnt-group">0</span></button>
-            <button class="pill" data-cat="openim" onclick="setCategory('openim')">企业微信 <span id="cnt-openim">0</span></button>
-            <button class="pill" data-cat="system" onclick="setCategory('system')">系统/助手 <span id="cnt-system">0</span></button>
-          </div>
-
-          <div class="bulk-bar">
-            <span id="filterSummary">显示 0 个会话</span>
-            <div class="bulk-btns">
-              <button class="btn btn-sm" onclick="selectVisible(true)">全选当前</button>
-              <button class="btn btn-sm" onclick="invertVisible()">反选</button>
-              <button class="btn btn-sm" onclick="selectByMinMsgs(100)">仅选 ≥100 条</button>
-              <button class="btn btn-sm" onclick="clearSelection()">清空已选</button>
-            </div>
-          </div>
-
-          <div class="chat-list-wrap">
-            <table class="chat-tbl">
-              <thead>
-                <tr>
-                  <th style="width: 34px;"><input type="checkbox" id="chkAll" onchange="selectVisible(this.checked)"></th>
-                  <th>会话名称</th>
-                  <th style="width: 74px;">类型</th>
-                  <th style="width: 78px; text-align:right;">消息数</th>
-                  <th style="width: 162px;">时间跨度</th>
-                  <th style="width: 68px; text-align:center;">操作</th>
-                </tr>
-              </thead>
-              <tbody id="chatTableBody">
-                <tr><td colspan="6"><div class="empty-state">正在连接微信数据库，请稍候…</div></td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
+    <!-- 右侧：时间跨度、压缩、多模态与导出配置 -->
+    <div class="card sticky-panel">
+      <div class="card-hd">
+        <h2 class="card-title">导出参数与压缩设置</h2>
       </div>
-
-      <!-- 右侧：时间跨度、压缩与导出配置 -->
-      <div class="card sticky-panel">
-        <div class="card-hd">
-          <h2 class="card-title">导出参数与压缩设置</h2>
+      <div class="card-bd">
+        <div class="form-section">
+          <div class="sec-label">
+            <span>1. 时间跨度</span>
+            <span class="sec-hint" id="rangeDesc">全部时间</span>
+          </div>
+          <div class="preset-grid" id="wxPresets">
+            <button class="preset-btn active" data-preset="all" onclick="setPreset('all')">全部时间</button>
+            <button class="preset-btn" data-preset="7d" onclick="setPreset('7d')">近 7 天</button>
+            <button class="preset-btn" data-preset="30d" onclick="setPreset('30d')">近 30 天</button>
+            <button class="preset-btn" data-preset="180d" onclick="setPreset('180d')">近半年</button>
+            <button class="preset-btn" data-preset="year" onclick="setPreset('year')">今年</button>
+            <button class="preset-btn" data-preset="custom" onclick="setPreset('custom')">自定义</button>
+          </div>
+          <div class="date-row">
+            <input type="date" id="wxSince" class="input" onchange="onCustomDateChange()">
+            <span style="color:var(--muted);">至</span>
+            <input type="date" id="wxUntil" class="input" onchange="onCustomDateChange()">
+          </div>
         </div>
-        <div class="card-bd">
-          <div class="form-section">
-            <div class="sec-label">
-              <span>1. 时间跨度</span>
-              <span class="sec-hint" id="rangeDesc">全部时间</span>
+
+        <div class="form-section">
+          <div class="sec-label">
+            <span>2. 压缩策略</span>
+            <span class="sec-hint">自动去重用户名、时间戳与 XML 噪音</span>
+          </div>
+          <div class="mode-cards" id="wxModes">
+            <div class="mode-card active" data-mode="compact" onclick="setMode('compact')">
+              <div class="mode-card-hd"><span>紧凑压缩（推荐）</span><span class="tag tag-private">平衡阅读与体积</span></div>
+              <div class="mode-card-desc">按日分节，同人 5 分钟内合并，省略秒与同分钟时间戳，连发纯媒体折叠 ×N</div>
             </div>
-            <div class="preset-grid" id="wxPresets">
-              <button class="preset-btn active" data-preset="all" onclick="setPreset('wx','all')">全部时间</button>
-              <button class="preset-btn" data-preset="7d" onclick="setPreset('wx','7d')">近 7 天</button>
-              <button class="preset-btn" data-preset="30d" onclick="setPreset('wx','30d')">近 30 天</button>
-              <button class="preset-btn" data-preset="180d" onclick="setPreset('wx','180d')">近半年</button>
-              <button class="preset-btn" data-preset="year" onclick="setPreset('wx','year')">今年</button>
-              <button class="preset-btn" data-preset="custom" onclick="setPreset('wx','custom')">自定义</button>
+            <div class="mode-card" data-mode="extreme" onclick="setMode('extreme')">
+              <div class="mode-card-hd"><span>极限压缩（AI 友好）</span><span class="tag tag-group">适合喂给 LLM</span></div>
+              <div class="mode-card-desc">15 分钟窗口合并，过滤纯表情/拍一拍/系统提示，群聊自动分配 U1/U2 短代号</div>
             </div>
-            <div class="date-row">
-              <input type="date" id="wxSince" class="input" onchange="onCustomDateChange('wx')">
-              <span style="color:var(--muted);">至</span>
-              <input type="date" id="wxUntil" class="input" onchange="onCustomDateChange('wx')">
+            <div class="mode-card" data-mode="light" onclick="setMode('light')">
+              <div class="mode-card-hd"><span>轻度压缩</span><span class="tag tag-system">完整归档</span></div>
+              <div class="mode-card-desc">仅按日分节并合并同人同分钟发言，保留全部消息与每块时间戳</div>
             </div>
           </div>
-
-          <div class="form-section">
-            <div class="sec-label">
-              <span>2. 压缩策略</span>
-              <span class="sec-hint">自动去重用户名、时间戳与 XML 噪音</span>
-            </div>
-            <div class="mode-cards" id="wxModes">
-              <div class="mode-card active" data-mode="compact" onclick="setMode('wx','compact')">
-                <div class="mode-card-hd"><span>紧凑压缩（推荐）</span><span class="tag tag-private">平衡阅读与体积</span></div>
-                <div class="mode-card-desc">按日分节，同人 5 分钟内合并，省略秒与同分钟时间戳，连发媒体折叠 ×N</div>
-              </div>
-              <div class="mode-card" data-mode="extreme" onclick="setMode('wx','extreme')">
-                <div class="mode-card-hd"><span>极限压缩（AI 友好）</span><span class="tag tag-group">适合喂给 LLM</span></div>
-                <div class="mode-card-desc">15 分钟窗口合并，过滤纯表情/拍一拍/系统提示，群聊自动分配 U1/U2 短代号</div>
-              </div>
-              <div class="mode-card" data-mode="light" onclick="setMode('wx','light')">
-                <div class="mode-card-hd"><span>轻度压缩</span><span class="tag tag-system">完整归档</span></div>
-                <div class="mode-card-desc">仅按日分节并合并同人同分钟发言，保留全部消息与每块时间戳</div>
-              </div>
-            </div>
-            <div class="inline-row" style="justify-content: space-between;">
-              <label for="wxMergeMin" style="font-size:12.5px;color:var(--muted);">同人连续发言合并窗口（分钟）</label>
-              <input id="wxMergeMin" type="number" min="1" max="60" value="5" class="input" style="width:76px;text-align:center;">
-            </div>
+          <div class="inline-row" style="justify-content: space-between;">
+            <label for="wxMergeMin" style="font-size:12.5px;color:var(--muted);">同人连续发言合并窗口（分钟）</label>
+            <input id="wxMergeMin" type="number" min="1" max="60" value="5" class="input" style="width:76px;text-align:center;">
           </div>
+        </div>
 
-          <div class="form-section">
-            <div class="sec-label">
-              <span>3. 体积过滤与输出位置</span>
-            </div>
-            <div class="inline-row" style="margin-bottom: 9px;">
-              <span style="font-size:12.5px;color:var(--muted);white-space:nowrap;">跳过小于</span>
-              <input id="wxMinKb" type="number" min="0" step="1" value="0" class="input" style="width:72px;text-align:center;">
-              <span style="font-size:12.5px;color:var(--muted);">KB</span>
-              <button class="btn btn-sm" onclick="setMinKb(0)">不限</button>
-              <button class="btn btn-sm" onclick="setMinKb(10)">≥10KB</button>
-              <button class="btn btn-sm" onclick="setMinKb(50)">≥50KB</button>
-            </div>
-            <div class="inline-row" style="margin-bottom: 6px;">
-              <input id="wxOutDir" class="input" style="flex:1;" placeholder="选择导出文件夹">
-              <button class="btn btn-sm" onclick="browseOutDir('wxOutDir')">浏览…</button>
-            </div>
-            <label class="checkbox-row">
-              <input type="checkbox" id="wxGenIndex" checked>
-              <span>生成总索引文件 <code>INDEX.md</code></span>
+        <div class="form-section">
+          <div class="sec-label">
+            <span>3. 多模态附件导出</span>
+            <span class="sec-hint" id="voiceReadyHint">微信内置转文字默认自动提取</span>
+          </div>
+          <div class="media-box">
+            <label class="checkbox-row" style="margin-top:0;">
+              <input type="checkbox" id="wxExportVoice" onchange="onVoiceToggle()">
+              <span><strong>导出语音音频</strong>（SILK v3 解码至 <code>voice/</code> 目录）</span>
             </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="wxMergeSingle">
-              <span>将已选会话合并导出为单个 Markdown 文件</span>
-            </label>
-          </div>
-
-          <button class="btn btn-primary" style="width:100%;padding:11px;font-size:14.5px;" id="btnExport" onclick="startExport()">
-            开始导出已选会话 (0)
-          </button>
-
-          <div id="progressBox" class="progress-box hidden">
-            <div style="display:flex;justify-content:space-between;font-size:12.5px;">
-              <strong id="progLabel">正在导出…</strong>
-              <span id="progCount">0 / 0</span>
+            <div id="voiceOptionsBox" class="media-sub hidden">
+              <div class="inline-row" style="justify-content: space-between;">
+                <label for="wxVoiceFormat" style="font-size:12px;color:var(--muted);">输出音频格式</label>
+                <select id="wxVoiceFormat" style="font-size:12px;padding:4px 8px;">
+                  <option value="wav">WAV（无损兼容，零外部依赖）</option>
+                  <option value="mp3" id="optMp3">MP3（约省 90% 体积，需 ffmpeg）</option>
+                </select>
+              </div>
+              <div style="font-size:11.5px;color:var(--muted);">
+                开启后每个会话以独立目录导出：<code>会话名/会话名.md</code> + <code>voice/</code>，Markdown 自动插入可点击的音频相对链接。
+              </div>
             </div>
-            <div class="progress-bar-bg"><div id="progFill" class="progress-bar-fill"></div></div>
-            <div id="progCur" style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+            <div class="planned-row">
+              <span class="planned-pill">图片 image/（后续扩展）</span>
+              <span class="planned-pill">视频 video/（后续扩展）</span>
+              <span class="planned-pill">文件 file/（后续扩展）</span>
+            </div>
           </div>
-
-          <div id="exportResult" class="result-card hidden"></div>
         </div>
+
+        <div class="form-section">
+          <div class="sec-label">
+            <span>4. 体积过滤与输出位置</span>
+          </div>
+          <div class="inline-row" style="margin-bottom: 9px;">
+            <span style="font-size:12.5px;color:var(--muted);white-space:nowrap;">跳过小于</span>
+            <input id="wxMinKb" type="number" min="0" step="1" value="0" class="input" style="width:72px;text-align:center;">
+            <span style="font-size:12.5px;color:var(--muted);">KB</span>
+            <button class="btn btn-sm" onclick="setMinKb(0)">不限</button>
+            <button class="btn btn-sm" onclick="setMinKb(10)">≥10KB</button>
+            <button class="btn btn-sm" onclick="setMinKb(50)">≥50KB</button>
+          </div>
+          <div class="inline-row" style="margin-bottom: 6px;">
+            <input id="wxOutDir" class="input" style="flex:1;" placeholder="选择导出文件夹">
+            <button class="btn btn-sm" onclick="browseOutDir('wxOutDir')">浏览…</button>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="wxGenIndex" checked>
+            <span>生成总索引文件 <code>INDEX.md</code></span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="wxMergeSingle">
+            <span>将已选会话合并导出为单个 Markdown 文件</span>
+          </label>
+        </div>
+
+        <button class="btn btn-primary" style="width:100%;padding:11px;font-size:14.5px;" id="btnExport" onclick="startExport()">
+          开始导出已选会话 (0)
+        </button>
+
+        <div id="progressBox" class="progress-box hidden">
+          <div style="display:flex;justify-content:space-between;font-size:12.5px;">
+            <strong id="progLabel">正在导出…</strong>
+            <span id="progCount">0 / 0</span>
+          </div>
+          <div class="progress-bar-bg"><div id="progFill" class="progress-bar-fill"></div></div>
+          <div id="progCur" style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+        </div>
+
+        <div id="exportResult" class="result-card hidden"></div>
       </div>
     </div>
-  </section>
-
-  <!-- TAB 2: LEGACY MARKDOWN COMPRESSOR -->
-  <section id="tab-legacy" class="hidden">
-    <div class="grid-main">
-      <div class="card">
-        <div class="card-hd">
-          <h2 class="card-title">旧版未压缩 Markdown 聊天记录压缩</h2>
-          <span class="sec-hint">绝不覆盖原文件，默认输出 <code>*_压缩.md</code></span>
-        </div>
-        <div class="card-bd">
-          <div id="legacyDrop" class="dropzone" onclick="document.getElementById('legacyFileInput').click()">
-            <div style="font-size:15px;font-weight:700;margin-bottom:6px;">将旧版 .md / .txt 文件拖放到此处</div>
-            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;">
-              自动兼容 <code>## YYYY-MM-DD + **角色** · HH:MM:SS</code>、<code>YYYY-MM-DD HH:MM:SS 角色</code> 等常见微信导出格式
-            </div>
-            <div class="inline-row" style="justify-content:center;" onclick="event.stopPropagation()">
-              <button class="btn btn-primary btn-sm" onclick="pickLegacyLocalFiles()">选择本地文件（支持原目录输出）</button>
-              <button class="btn btn-sm" onclick="document.getElementById('legacyFileInput').click()">浏览器上传文件</button>
-            </div>
-            <input type="file" id="legacyFileInput" multiple accept=".md,.txt" class="hidden" onchange="handleLegacyUpload(this.files)">
-          </div>
-
-          <div id="legacyFileList" style="margin-top: 14px;"></div>
-          <div id="legacyResults" style="margin-top: 14px;"></div>
-        </div>
-      </div>
-
-      <div class="card sticky-panel">
-        <div class="card-hd"><h2 class="card-title">压缩参数</h2></div>
-        <div class="card-bd">
-          <div class="form-section">
-            <div class="sec-label"><span>时间筛选（可选）</span></div>
-            <div class="preset-grid" id="lgPresets">
-              <button class="preset-btn active" data-preset="all" onclick="setPreset('lg','all')">全部时间</button>
-              <button class="preset-btn" data-preset="30d" onclick="setPreset('lg','30d')">近 30 天</button>
-              <button class="preset-btn" data-preset="180d" onclick="setPreset('lg','180d')">近半年</button>
-              <button class="preset-btn" data-preset="year" onclick="setPreset('lg','year')">今年</button>
-              <button class="preset-btn" data-preset="custom" onclick="setPreset('lg','custom')">自定义</button>
-            </div>
-            <div class="date-row">
-              <input type="date" id="lgSince" class="input" onchange="onCustomDateChange('lg')">
-              <span style="color:var(--muted);">至</span>
-              <input type="date" id="lgUntil" class="input" onchange="onCustomDateChange('lg')">
-            </div>
-          </div>
-
-          <div class="form-section">
-            <div class="sec-label"><span>压缩模式</span></div>
-            <div class="mode-cards" id="lgModes">
-              <div class="mode-card active" data-mode="compact" onclick="setMode('lg','compact')">
-                <div class="mode-card-hd"><span>紧凑压缩（推荐）</span></div>
-                <div class="mode-card-desc">同人 5 分钟内合并、精简时间与多行引用、清理冗余转义</div>
-              </div>
-              <div class="mode-card" data-mode="extreme" onclick="setMode('lg','extreme')">
-                <div class="mode-card-hd"><span>极限压缩</span></div>
-                <div class="mode-card-desc">15 分钟合并窗口，过滤系统提示与纯表情</div>
-              </div>
-              <div class="mode-card" data-mode="light" onclick="setMode('lg','light')">
-                <div class="mode-card-hd"><span>轻度压缩</span></div>
-                <div class="mode-card-desc">仅合并同人同分钟发言</div>
-              </div>
-            </div>
-            <div class="inline-row" style="justify-content: space-between;">
-              <label style="font-size:12.5px;color:var(--muted);">连续发言合并窗口（分钟）</label>
-              <input id="lgMergeMin" type="number" min="1" max="60" value="5" class="input" style="width:76px;text-align:center;">
-            </div>
-          </div>
-
-          <div class="form-section">
-            <div class="sec-label">
-              <span>输出目录</span>
-              <span class="sec-hint">留空则保存到原文件同目录</span>
-            </div>
-            <div class="inline-row">
-              <input id="lgOutDir" class="input" style="flex:1;" placeholder="留空 = 原文件所在目录">
-              <button class="btn btn-sm" onclick="browseOutDir('lgOutDir')">浏览…</button>
-            </div>
-          </div>
-
-          <button class="btn btn-primary" style="width:100%;padding:11px;font-size:14.5px;" id="btnLegacyRun" onclick="runLegacyCompress()">
-            开始批量压缩
-          </button>
-        </div>
-      </div>
-    </div>
-  </section>
+  </div>
 </main>
 
 <!-- 实时 Markdown 预览弹窗 -->
@@ -785,9 +721,10 @@ const state = {
   chats: [],
   selected: new Set(),
   category: "all",
-  wx: { preset: "all", mode: "compact" },
-  lg: { preset: "all", mode: "compact" },
-  legacyFiles: [], // {id, filename, file_path, content, size}
+  preset: "all",
+  mode: "compact",
+  ffmpegAvailable: false,
+  silkAvailable: true,
   previewRaw: "",
   previewView: "rendered",
 };
@@ -810,12 +747,6 @@ function escHtml(s) {
   }[c]));
 }
 
-function switchTab(name) {
-  document.querySelectorAll(".nav-tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
-  document.getElementById("tab-wechat").classList.toggle("hidden", name !== "wechat");
-  document.getElementById("tab-legacy").classList.toggle("hidden", name !== "legacy");
-}
-
 function showError(msg) {
   const el = document.getElementById("errorBanner");
   if (!msg) { el.classList.add("hidden"); el.textContent = ""; return; }
@@ -823,10 +754,27 @@ function showError(msg) {
   el.classList.remove("hidden");
 }
 
+function onVoiceToggle() {
+  const checked = document.getElementById("wxExportVoice").checked;
+  document.getElementById("voiceOptionsBox").classList.toggle("hidden", !checked);
+}
+
 function updateStatusUI(info) {
   const pill = document.getElementById("statusPill");
   const txt = document.getElementById("statusText");
   const meta = document.getElementById("connMeta");
+  const voiceHint = document.getElementById("voiceReadyHint");
+  const voiceChk = document.getElementById("wxExportVoice");
+  const optMp3 = document.getElementById("optMp3");
+
+  state.ffmpegAvailable = !!info.ffmpeg_available;
+  state.silkAvailable = info.silk_decoder_available !== false;
+  if (optMp3) {
+    optMp3.textContent = state.ffmpegAvailable
+      ? "MP3（约省 90% 体积 · 已检测到 ffmpeg）"
+      : "MP3（未检测到 ffmpeg，将自动回落 WAV）";
+  }
+
   if (!document.getElementById("wxOutDir").value && info.default_out_dir) {
     document.getElementById("wxOutDir").value = info.default_out_dir;
   }
@@ -837,17 +785,34 @@ function updateStatusUI(info) {
   if (info.connected) {
     pill.className = "status-pill ok";
     txt.textContent = `已连接 · ${info.total_chats} 个会话`;
+    const voiceBadge = info.voice_db_ready
+      ? `<span>|</span><span>语音库就绪 <strong>${(info.voice_count || 0).toLocaleString()}</strong> 条</span>`
+      : "";
     meta.innerHTML =
       `<span>账号：<strong>${escHtml(info.self_nick || info.wxid)}</strong></span>` +
       `<span>|</span>` +
       `<span>共 <strong>${info.total_chats}</strong> 个非空会话 · <strong>${info.total_messages.toLocaleString()}</strong> 条消息</span>` +
       `<span>|</span>` +
-      `<span>私聊 ${info.counts.private || 0} / 群聊 ${info.counts.group || 0} / 企业微信 ${info.counts.openim || 0}</span>`;
+      `<span>私聊 ${info.counts.private || 0} / 群聊 ${info.counts.group || 0} / 企业微信 ${info.counts.openim || 0}</span>` +
+      voiceBadge;
     document.getElementById("cnt-all").textContent = info.total_chats;
     document.getElementById("cnt-private").textContent = info.counts.private || 0;
     document.getElementById("cnt-group").textContent = info.counts.group || 0;
     document.getElementById("cnt-openim").textContent = info.counts.openim || 0;
     document.getElementById("cnt-system").textContent = info.counts.system || 0;
+
+    if (!state.silkAvailable) {
+      voiceChk.disabled = true;
+      voiceChk.checked = false;
+      onVoiceToggle();
+      voiceHint.textContent = "缺少 pysilk-mod，暂不可导出音频";
+    } else if (info.voice_db_ready) {
+      voiceChk.disabled = false;
+      voiceHint.textContent = `已索引 ${(info.voice_count || 0).toLocaleString()} 条可解码语音`;
+    } else {
+      voiceChk.disabled = false;
+      voiceHint.textContent = "未检测到本地 media 语音库（仅提取内置转文字）";
+    }
   } else {
     pill.className = "status-pill " + (info.error ? "err" : "");
     txt.textContent = info.weixin_running ? "未连接" : "未检测到微信运行";
@@ -864,7 +829,7 @@ async function connectWeChat(forceRefresh) {
   btn.disabled = true; btnR.disabled = true;
   document.getElementById("statusText").textContent = "正在读取密钥并解密…";
   document.getElementById("chatTableBody").innerHTML =
-    `<tr><td colspan="6"><div class="empty-state">正在从 Weixin.exe 只读提取密钥并索引会话（通常需 2~5 秒）…</div></td></tr>`;
+    `<tr><td colspan="6"><div class="empty-state">正在从 Weixin.exe 只读提取密钥并索引会话与语音库（通常需 2~5 秒）…</div></td></tr>`;
   try {
     const dbDir = document.getElementById("dbDirInput").value.trim();
     const info = await api("/api/connect", "POST", { db_dir: dbDir || null });
@@ -931,7 +896,7 @@ function renderChatTable() {
     const sub = (c.remark && c.nick_name && c.remark !== c.nick_name) ? `昵称: ${c.nick_name}` : c.username;
     const span = c.first_date && c.last_date ? `${c.first_date} ~ ${c.last_date}` : "-";
     const uEnc = encodeURIComponent(c.username);
-    return `<tr class="${sel ? "selected" : ""}" onclick="toggleChat('${uEnc}', event)">
+    return `<tr class="${sel ? "selected" : ""}" onclick="toggleChat('${uEnc}')">
       <td><input type="checkbox" ${sel ? "checked" : ""} onclick="event.stopPropagation(); toggleChat('${uEnc}')"></td>
       <td>
         <div class="chat-name-cell">
@@ -1002,12 +967,11 @@ function fmtDateISO(d) {
   return `${y}-${m}-${day}`;
 }
 
-function setPreset(scope, preset) {
-  state[scope].preset = preset;
-  const box = document.getElementById(scope + "Presets");
-  box.querySelectorAll(".preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === preset));
-  const sEl = document.getElementById(scope + "Since");
-  const uEl = document.getElementById(scope + "Until");
+function setPreset(preset) {
+  state.preset = preset;
+  document.querySelectorAll("#wxPresets .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === preset));
+  const sEl = document.getElementById("wxSince");
+  const uEl = document.getElementById("wxUntil");
   const today = new Date();
   if (preset === "all") {
     sEl.value = ""; uEl.value = "";
@@ -1020,14 +984,13 @@ function setPreset(scope, preset) {
     sEl.value = `${today.getFullYear()}-01-01`;
     uEl.value = fmtDateISO(today);
   }
-  if (scope === "wx") updateRangeDesc();
+  updateRangeDesc();
 }
 
-function onCustomDateChange(scope) {
-  state[scope].preset = "custom";
-  const box = document.getElementById(scope + "Presets");
-  box.querySelectorAll(".preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === "custom"));
-  if (scope === "wx") updateRangeDesc();
+function onCustomDateChange() {
+  state.preset = "custom";
+  document.querySelectorAll("#wxPresets .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === "custom"));
+  updateRangeDesc();
 }
 
 function updateRangeDesc() {
@@ -1036,10 +999,10 @@ function updateRangeDesc() {
   document.getElementById("rangeDesc").textContent = (!s && !u) ? "全部时间" : `${s || "不限"} ~ ${u || "至今"}`;
 }
 
-function setMode(scope, mode) {
-  state[scope].mode = mode;
-  document.querySelectorAll(`#${scope}Modes .mode-card`).forEach(c => c.classList.toggle("active", c.dataset.mode === mode));
-  const mEl = document.getElementById(scope + "MergeMin");
+function setMode(mode) {
+  state.mode = mode;
+  document.querySelectorAll("#wxModes .mode-card").forEach(c => c.classList.toggle("active", c.dataset.mode === mode));
+  const mEl = document.getElementById("wxMergeMin");
   if (mode === "extreme" && Number(mEl.value) < 15) mEl.value = 15;
   else if (mode === "compact") mEl.value = 5;
   else if (mode === "light") mEl.value = 1;
@@ -1063,7 +1026,7 @@ async function browseDbDir() {
   } catch (e) { showError(e.message); }
 }
 
-// 轻量离线 Markdown 渲染（面向聊天记录结构）
+// 轻量离线 Markdown 渲染（面向聊天记录结构，安全转义）
 function renderSimpleMarkdown(md) {
   const lines = md.split("\n");
   let out = [];
@@ -1075,6 +1038,7 @@ function renderSimpleMarkdown(md) {
     h = h.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     h = h.replace(/\*([^*]+)\*/g, "<em>$1</em>");
     h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    h = h.replace(/\[([^\]]+)\]\(((?:voice|image|video|file)\/[^)]+)\)/g, '<span class="media-chip" title="$2">🔊 $1</span>');
     return h;
   };
   for (const ln of lines) {
@@ -1133,19 +1097,25 @@ async function openChatPreview(uEnc) {
   try {
     const res = await api("/api/preview", "POST", {
       username,
-      compression: state.wx.mode,
+      compression: state.mode,
       merge_minutes: Number(document.getElementById("wxMergeMin").value) || 5,
-      preset: state.wx.preset,
+      preset: state.preset,
       since: document.getElementById("wxSince").value || null,
       until: document.getElementById("wxUntil").value || null,
+      export_voice: document.getElementById("wxExportVoice").checked,
+      voice_format: document.getElementById("wxVoiceFormat").value,
       max_messages: 250,
     });
     const st = res.stats;
+    const voiceStat = st.voice_messages
+      ? `<span>语音消息：<strong>${st.voice_messages}</strong> 条（可解码 ${st.exportable_voices || 0} 条）</span>`
+      : "";
     const statsHtml =
       `<span>原始消息：<strong>${st.raw_messages.toLocaleString()}</strong> 条</span>` +
       `<span>发言块：<strong>${st.blocks.toLocaleString()}</strong>（用户名重复 -${st.username_reduction_pct}%）</span>` +
       `<span>时间戳：<strong>${st.timestamps_emitted.toLocaleString()}</strong>（-${st.timestamp_reduction_pct}%）</span>` +
-      `<span>预计大小：<strong>${st.estimated_kb} KB</strong></span>`;
+      `<span>预计 MD 大小：<strong>${st.estimated_kb} KB</strong></span>` +
+      voiceStat;
     showPreviewModal(`预览：${res.title}`, res.range_label, statsHtml, res.markdown);
   } catch (e) {
     showError("预览失败：" + e.message);
@@ -1170,14 +1140,16 @@ async function startExport() {
     const { job_id } = await api("/api/export", "POST", {
       usernames,
       out_dir: document.getElementById("wxOutDir").value.trim(),
-      compression: state.wx.mode,
+      compression: state.mode,
       merge_minutes: Number(document.getElementById("wxMergeMin").value) || 5,
-      preset: state.wx.preset,
+      preset: state.preset,
       since: document.getElementById("wxSince").value || null,
       until: document.getElementById("wxUntil").value || null,
       min_kb: Number(document.getElementById("wxMinKb").value) || 0,
       generate_index: document.getElementById("wxGenIndex").checked,
       merge_single_file: document.getElementById("wxMergeSingle").checked,
+      export_voice: document.getElementById("wxExportVoice").checked,
+      voice_format: document.getElementById("wxVoiceFormat").value,
     });
 
     while (true) {
@@ -1205,11 +1177,14 @@ async function startExport() {
   }
 }
 
+function fmtSize(bytes) {
+  return bytes >= 1048576
+    ? `${(bytes / 1048576).toFixed(2)} MB`
+    : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
 function renderExportResult(r) {
   const box = document.getElementById("exportResult");
-  const sizeStr = r.total_bytes >= 1048576
-    ? `${(r.total_bytes / 1048576).toFixed(2)} MB`
-    : `${(r.total_bytes / 1024).toFixed(1)} KB`;
   const skipNotes = [];
   if (r.skipped_empty) skipNotes.push(`时间段内无消息跳过 ${r.skipped_empty} 个`);
   if (r.skipped_small) skipNotes.push(`小于体积阈值跳过 ${r.skipped_small} 个`);
@@ -1218,14 +1193,18 @@ function renderExportResult(r) {
   const idxEnc = r.index_path ? encodeURIComponent(r.index_path) : "";
   const mrgEnc = r.merged_file_path ? encodeURIComponent(r.merged_file_path) : "";
 
+  const voiceCard = r.exported_voices > 0
+    ? `<div class="stat-mini"><div class="k">导出语音音频</div><div class="v">${r.exported_voices.toLocaleString()} 条 (${fmtSize(r.voice_bytes || 0)})</div></div>`
+    : `<div class="stat-mini"><div class="k">时间戳重复减少</div><div class="v">-${r.timestamp_reduction_pct}%</div></div>`;
+
   box.innerHTML =
     `<div style="font-weight:700;color:#047857;font-size:14.5px;">导出完成（耗时 ${r.elapsed_sec}s）</div>` +
     `<div style="font-size:12px;color:var(--muted);margin-top:2px;">范围：${escHtml(r.range_label)}${skipNotes.length ? " · " + skipNotes.join("，") : ""}</div>` +
     `<div class="result-grid">` +
       `<div class="stat-mini"><div class="k">导出会话</div><div class="v">${r.exported_chats} 个</div></div>` +
-      `<div class="stat-mini"><div class="k">总大小</div><div class="v">${sizeStr}</div></div>` +
+      `<div class="stat-mini"><div class="k">总大小</div><div class="v">${fmtSize(r.total_bytes)}</div></div>` +
       `<div class="stat-mini"><div class="k">用户名重复减少</div><div class="v">-${r.username_reduction_pct}%</div></div>` +
-      `<div class="stat-mini"><div class="k">时间戳重复减少</div><div class="v">-${r.timestamp_reduction_pct}%</div></div>` +
+      voiceCard +
     `</div>` +
     `<div class="inline-row" style="flex-wrap:wrap;">` +
       `<button class="btn btn-primary btn-sm" onclick="openLocalPath('${outEnc}')">打开输出文件夹</button>` +
@@ -1241,150 +1220,6 @@ async function openLocalPath(pEnc) {
   } catch (e) { showError("打开路径失败：" + e.message); }
 }
 
-// =========================================================================
-// 旧版 Markdown 压缩功能
-// =========================================================================
-const dropEl = document.getElementById("legacyDrop");
-dropEl.addEventListener("dragover", e => { e.preventDefault(); dropEl.classList.add("dragover"); });
-dropEl.addEventListener("dragleave", () => dropEl.classList.remove("dragover"));
-dropEl.addEventListener("drop", e => {
-  e.preventDefault();
-  dropEl.classList.remove("dragover");
-  handleLegacyUpload(e.dataTransfer.files);
-});
-
-async function pickLegacyLocalFiles() {
-  try {
-    const res = await api("/api/dialog/files", "POST", {});
-    for (const f of (res.files || [])) {
-      if (!state.legacyFiles.some(x => x.file_path && x.file_path === f.file_path)) {
-        state.legacyFiles.push({
-          id: Math.random().toString(36).slice(2, 10),
-          filename: f.filename,
-          file_path: f.file_path,
-          content: null,
-          size: f.size,
-        });
-      }
-    }
-    renderLegacyList();
-  } catch (e) { alert(e.message); }
-}
-
-async function handleLegacyUpload(fileList) {
-  for (const f of fileList) {
-    const text = await f.text();
-    state.legacyFiles.push({
-      id: Math.random().toString(36).slice(2, 10),
-      filename: f.name,
-      file_path: "",
-      content: text,
-      size: f.size,
-    });
-  }
-  renderLegacyList();
-}
-
-function removeLegacyFile(id) {
-  state.legacyFiles = state.legacyFiles.filter(x => x.id !== id);
-  renderLegacyList();
-}
-
-function renderLegacyList() {
-  const el = document.getElementById("legacyFileList");
-  if (!state.legacyFiles.length) {
-    el.innerHTML = `<div class="empty-state" style="padding:24px;">暂未添加文件</div>`;
-    return;
-  }
-  el.innerHTML = state.legacyFiles.map(f => {
-    const kb = (f.size / 1024).toFixed(1);
-    const sub = f.file_path ? f.file_path : "浏览器上传（将保存至输出目录）";
-    return `<div class="file-item">
-      <div style="min-width:0;">
-        <div style="font-weight:600;">${escHtml(f.filename)} <span class="ver-badge">${kb} KB</span></div>
-        <div style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:520px;">${escHtml(sub)}</div>
-      </div>
-      <div class="inline-row">
-        <button class="btn btn-sm" onclick="previewLegacy('${f.id}')">预览压缩效果</button>
-        <button class="btn btn-sm btn-danger-ghost" onclick="removeLegacyFile('${f.id}')">移除</button>
-      </div>
-    </div>`;
-  }).join("");
-}
-
-async function previewLegacy(id) {
-  const f = state.legacyFiles.find(x => x.id === id);
-  if (!f) return;
-  try {
-    const res = await api("/api/legacy/preview", "POST", {
-      filename: f.filename,
-      file_path: f.file_path || null,
-      content: f.content,
-      compression: state.lg.mode,
-      merge_minutes: Number(document.getElementById("lgMergeMin").value) || 5,
-      preset: state.lg.preset,
-      since: document.getElementById("lgSince").value || null,
-      until: document.getElementById("lgUntil").value || null,
-    });
-    const st = res.stats;
-    const szDelta = st.size_reduction_pct >= 0 ? `-${st.size_reduction_pct}%` : `+${Math.abs(st.size_reduction_pct)}%`;
-    const lnDelta = st.line_reduction_pct >= 0 ? `-${st.line_reduction_pct}%` : `+${Math.abs(st.line_reduction_pct)}%`;
-    const statsHtml =
-      `<span>识别格式：<strong>${escHtml(st.detected_format)}</strong></span>` +
-      `<span>消息：<strong>${st.raw_messages.toLocaleString()}</strong> 条 → <strong>${st.blocks.toLocaleString()}</strong> 块</span>` +
-      `<span>行数：<strong>${st.src_lines.toLocaleString()} → ${st.dst_lines.toLocaleString()}</strong> (${lnDelta})</span>` +
-      `<span>体积：<strong>${(st.src_bytes/1024).toFixed(1)} KB → ${(st.dst_bytes/1024).toFixed(1)} KB</strong> (${szDelta})</span>`;
-    showPreviewModal(`压缩预览：${f.filename}`, res.range_label, statsHtml, res.preview_markdown);
-  } catch (e) {
-    alert("预览失败：" + e.message);
-  }
-}
-
-async function runLegacyCompress() {
-  if (!state.legacyFiles.length) { alert("请先添加至少一个 .md 文件。"); return; }
-  const btn = document.getElementById("btnLegacyRun");
-  btn.disabled = true; btn.textContent = "正在压缩…";
-  try {
-    const res = await api("/api/legacy/compress", "POST", {
-      files: state.legacyFiles.map(f => ({
-        filename: f.filename,
-        file_path: f.file_path || null,
-        content: f.content,
-      })),
-      out_dir: document.getElementById("lgOutDir").value.trim(),
-      compression: state.lg.mode,
-      merge_minutes: Number(document.getElementById("lgMergeMin").value) || 5,
-      preset: state.lg.preset,
-      since: document.getElementById("lgSince").value || null,
-      until: document.getElementById("lgUntil").value || null,
-    });
-    const rEl = document.getElementById("legacyResults");
-    rEl.innerHTML = res.results.map(item => {
-      if (!item.ok) {
-        return `<div class="alert alert-err"><strong>${escHtml(item.filename)}</strong>：${escHtml(item.error)}</div>`;
-      }
-      const st = item.stats;
-      const szDelta = st.size_reduction_pct >= 0 ? `-${st.size_reduction_pct}%` : `+${Math.abs(st.size_reduction_pct)}%`;
-      const enc = encodeURIComponent(item.out_path);
-      return `<div class="result-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <strong>${escHtml(item.filename)} → 压缩成功</strong>
-          <button class="btn btn-sm btn-primary" onclick="openLocalPath('${enc}')">打开文件</button>
-        </div>
-        <div style="font-size:12px;color:var(--muted);margin-top:4px;">保存路径：${escHtml(item.out_path)}</div>
-        <div style="font-size:12.5px;margin-top:6px;">
-          消息 <strong>${st.raw_messages.toLocaleString()}</strong> 条 → <strong>${st.blocks.toLocaleString()}</strong> 块（用户名 -${st.username_reduction_pct}%，时间戳 -${st.timestamp_reduction_pct}%），
-          体积 <strong>${(st.src_bytes/1024).toFixed(1)} KB → ${(st.dst_bytes/1024).toFixed(1)} KB（${szDelta}）</strong>
-        </div>
-      </div>`;
-    }).join("");
-  } catch (e) {
-    alert("压缩失败：" + e.message);
-  } finally {
-    btn.disabled = false; btn.textContent = "开始批量压缩";
-  }
-}
-
 async function shutdownApp() {
   if (!confirm("确定安全退出？退出后将自动清理所有临时解密文件。")) return;
   try { await api("/api/shutdown", "POST", {}); } catch (_) {}
@@ -1396,7 +1231,6 @@ async function shutdownApp() {
 
 // 页面初始化：自动尝试探测并连接微信
 (async function init() {
-  renderLegacyList();
   try {
     const info = await api("/api/status");
     updateStatusUI(info);
@@ -1404,7 +1238,7 @@ async function shutdownApp() {
       await connectWeChat(false);
     } else {
       document.getElementById("chatTableBody").innerHTML =
-        `<tr><td colspan="6"><div class="empty-state">请先登录电脑版微信 4.x，然后点击上方「连接微信」。<br>若只需压缩已有旧版 .md 文件，可直接切换到上方「旧版 Markdown 压缩」标签页。</div></td></tr>`;
+        `<tr><td colspan="6"><div class="empty-state">请先登录电脑版微信 4.x，然后点击上方「连接微信」。</div></td></tr>`;
     }
   } catch (e) {
     showError("初始化失败：" + e.message);

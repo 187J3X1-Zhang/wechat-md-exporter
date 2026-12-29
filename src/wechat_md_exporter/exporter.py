@@ -1,4 +1,4 @@
-"""高层导出、日期范围计算、实时预览与 INDEX.md 索引生成服务。"""
+"""高层导出、日期范围计算、实时预览、多模态语音导出与 INDEX.md 索引生成服务。"""
 
 from __future__ import annotations
 
@@ -7,17 +7,25 @@ import os
 import re
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .compressor import render_chat_markdown, sanitize_filename
+from .media import (
+    MODALITY_SUBDIRS,
+    MediaExportOptions,
+    build_voice_stem,
+    export_voice_blob,
+    is_ffmpeg_available,
+    is_silk_decoder_available,
+)
 from .parser import parse_message_content
-from .wechat4 import ChatSummary, WeChatDataSession
+from .wechat4 import ChatSummary, RawMessage, WeChatDataSession
 
 
 @dataclass
 class ExportOptions:
-    out_dir: str = "./exports"
+    out_dir: str = "./wechat_exports"
     compression: str = "compact"  # compact | extreme | light
     merge_minutes: int = 5
     since: Optional[str] = None   # YYYY-MM-DD
@@ -26,6 +34,7 @@ class ExportOptions:
     min_kb: float = 0.0
     generate_index: bool = True
     merge_single_file: bool = False
+    media: MediaExportOptions = field(default_factory=MediaExportOptions)
 
 
 def resolve_time_range(
@@ -53,7 +62,6 @@ def resolve_time_range(
         start_dt = datetime.datetime(now.year, 1, 1, 0, 0, 0)
         return int(start_dt.timestamp()), None, f"今年（{now.year}-01-01 起）"
 
-    # 支持 --recent 形式的灵活短语（如 14d / 6m / 1y）
     m_rel = re.fullmatch(r"(\d+)([dmy])", p)
     if m_rel and not since and not until:
         n, unit = int(m_rel.group(1)), m_rel.group(2)
@@ -81,12 +89,56 @@ def resolve_time_range(
     return since_ts, until_ts, label
 
 
+def _resolve_sender(
+    session: WeChatDataSession,
+    chat_username: str,
+    sender_wxid: str,
+    is_group: bool,
+    display_title: str,
+) -> str:
+    if hasattr(session, "resolve_sender_name"):
+        return session.resolve_sender_name(chat_username, sender_wxid, is_group, display_title)
+    if not sender_wxid:
+        return display_title if not is_group else "未知成员"
+    if sender_wxid == session.self_wxid:
+        return "我"
+    return session.name_map.get(sender_wxid, sender_wxid)
+
+
+def _normalize_raw_message(row) -> RawMessage:
+    if isinstance(row, RawMessage):
+        return row
+    # 兼容轻量测试 mock 的元组形式
+    if len(row) >= 8:
+        return RawMessage(
+            local_id=int(row[0] or 0),
+            server_id=int(row[1] or 0),
+            local_type=int(row[2] or 0),
+            sender_wxid=str(row[3] or ""),
+            create_time=int(row[4] or 0),
+            message_content=row[5],
+            compress_content=row[6],
+            packed_info_data=row[7],
+        )
+    return RawMessage(
+        local_id=0,
+        server_id=0,
+        local_type=int(row[0] or 0),
+        sender_wxid=str(row[1] or ""),
+        create_time=int(row[2] or 0),
+        message_content=row[3],
+        compress_content=row[4],
+        packed_info_data=None,
+    )
+
+
 def _build_parsed_messages(
     session: WeChatDataSession,
     username: str,
     since_ts: Optional[int],
     until_ts: Optional[int],
-) -> Tuple[List[dict], bool, str, dict]:
+    voice_link_resolver: Optional[Callable[[RawMessage], Optional[str]]] = None,
+) -> Tuple[List[dict], bool, str, dict, int]:
     is_group = username.endswith("@chatroom")
     cinfo = session.contacts.get(
         username, {"remark": "", "nick_name": "", "alias": "", "local_type": 0}
@@ -95,28 +147,40 @@ def _build_parsed_messages(
     raw_rows = session.fetch_raw_messages(username, since_ts=since_ts, until_ts=until_ts)
 
     parsed: List[dict] = []
-    for ltype, sender_wxid, ctime, content, comp in raw_rows:
+    voice_msg_total = 0
+    for row in raw_rows:
+        msg = _normalize_raw_message(row)
+        low = msg.local_type & 0xFFFFFFFF
+        voice_link: Optional[str] = None
+        if low == 34:
+            voice_msg_total += 1
+            if voice_link_resolver is not None:
+                voice_link = voice_link_resolver(msg)
+
         txt, kind, prefix_sender = parse_message_content(
-            ltype, content, comp, is_group, session.name_map, session.self_wxid
+            msg.local_type,
+            msg.message_content,
+            msg.compress_content,
+            is_group,
+            session.name_map,
+            session.self_wxid,
+            known_sender_wxid=msg.sender_wxid,
+            packed_info=msg.packed_info_data,
+            voice_link=voice_link,
         )
-        if not sender_wxid and prefix_sender:
-            sender_wxid = prefix_sender
+        sender_wxid = msg.sender_wxid or (prefix_sender or "")
         if kind == "system":
             sender_name = ""
-        elif sender_wxid == session.self_wxid:
-            sender_name = "我"
-        elif sender_wxid:
-            sender_name = session.name_map.get(sender_wxid, sender_wxid)
         else:
-            sender_name = display_title if not is_group else "未知成员"
+            sender_name = _resolve_sender(session, username, sender_wxid, is_group, display_title)
 
         parsed.append({
-            "ts": int(ctime or 0),
+            "ts": msg.create_time,
             "sender": sender_name,
             "text": txt,
             "kind": kind,
         })
-    return parsed, is_group, display_title, cinfo
+    return parsed, is_group, display_title, cinfo, voice_msg_total
 
 
 def preview_chat(
@@ -125,12 +189,35 @@ def preview_chat(
     options: ExportOptions,
     max_messages: int = 250,
 ) -> dict:
-    """按当前时间跨度与压缩设置生成单个会话的实时预览与压缩统计。"""
+    """按当前时间跨度、压缩与多模态设置生成单个会话的实时只读预览（不写音频文件）。"""
     since_ts, until_ts, range_label = resolve_time_range(
         options.preset, options.since, options.until
     )
-    parsed, is_group, display_title, cinfo = _build_parsed_messages(
-        session, username, since_ts, until_ts
+
+    exportable_voices = 0
+    preview_ext = (
+        "mp3"
+        if (options.media.normalized_voice_format() == "mp3" and is_ffmpeg_available())
+        else "wav"
+    )
+    voice_subdir = MODALITY_SUBDIRS["voice"]
+
+    def _preview_voice_link(msg: RawMessage) -> Optional[str]:
+        nonlocal exportable_voices
+        has_blob = (
+            hasattr(session, "has_voice_blob")
+            and session.has_voice_blob(msg.server_id, username, msg.local_id)
+        )
+        if not has_blob:
+            return None
+        exportable_voices += 1
+        if not options.media.voice:
+            return None
+        stem = build_voice_stem(msg.create_time, msg.server_id, msg.local_id)
+        return f"{voice_subdir}/{stem}.{preview_ext}"
+
+    parsed, is_group, display_title, cinfo, voice_total = _build_parsed_messages(
+        session, username, since_ts, until_ts, voice_link_resolver=_preview_voice_link
     )
     if not parsed:
         return {
@@ -147,10 +234,17 @@ def preview_chat(
                 "username_reduction_pct": 0.0,
                 "timestamp_reduction_pct": 0.0,
                 "estimated_kb": 0.0,
+                "voice_messages": 0,
+                "exportable_voices": 0,
             },
         }
 
-    # 先对完整消息算一次精确压缩结果，再按需截断预览展示，确保统计 100% 真实
+    extra_meta: List[str] = []
+    if options.media.voice and exportable_voices > 0:
+        extra_meta.append(
+            f"语音附件：预计导出 {exportable_voices} 条音频至 `{voice_subdir}/`（格式：{preview_ext.upper()}）"
+        )
+
     full_md, full_st = render_chat_markdown(
         chat_title=display_title,
         chat_username=username,
@@ -160,6 +254,7 @@ def preview_chat(
         self_nick=session.self_nick,
         compression=options.compression,
         merge_minutes=options.merge_minutes,
+        extra_meta_lines=extra_meta,
     )
 
     truncated = False
@@ -176,6 +271,7 @@ def preview_chat(
             self_nick=session.self_nick,
             compression=options.compression,
             merge_minutes=options.merge_minutes,
+            extra_meta_lines=extra_meta,
         )
         preview_md = (
             f"> ℹ️ 预览模式：该会话在所选范围内共 **{len(parsed):,}** 条消息，"
@@ -201,6 +297,8 @@ def preview_chat(
             "username_reduction_pct": round((1 - full_st["blocks"] / raw_n) * 100, 1) if raw_n else 0.0,
             "timestamp_reduction_pct": round((1 - full_st["timestamps_emitted"] / raw_n) * 100, 1) if raw_n else 0.0,
             "estimated_kb": round(full_st["bytes"] / 1024.0, 1),
+            "voice_messages": voice_total,
+            "exportable_voices": exportable_voices,
         },
     }
 
@@ -242,13 +340,39 @@ def filter_chats(
     return result
 
 
+def _cleanup_created_files(paths: Sequence[str], dirs_to_prune: Sequence[str]) -> None:
+    for p in paths:
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except OSError:
+            pass
+    for d in dirs_to_prune:
+        try:
+            if os.path.isdir(d) and not os.listdir(d):
+                os.rmdir(d)
+        except OSError:
+            pass
+
+
 def export_chats(
     session: WeChatDataSession,
     usernames: Sequence[str],
     options: ExportOptions,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> dict:
-    """导出指定会话列表到 Markdown 文件，返回详细导出统计。"""
+    """导出指定会话列表到 Markdown（及可选多模态目录），返回详细导出统计。
+
+    目录布局规范：
+      - 纯文本模式（未开启任何媒体开关）：
+          <out_dir>/<私聊|群聊>/<会话名>.md
+      - 多模态导出模式（如开启 voice 导出）：
+          <out_dir>/<私聊|群聊>/<会话名>/<会话名>.md
+          <out_dir>/<私聊|群聊>/<会话名>/voice/<YYYYMMDD_HHMMSS_svrid>.<wav|mp3>
+      - 合并单文件模式（merge_single_file=True）：
+          <out_dir>/微信聊天记录合并_<时间戳>.md
+          <out_dir>/voice/<会话名>_<YYYYMMDD_HHMMSS_svrid>.<wav|mp3>
+    """
     t0 = time.time()
     since_ts, until_ts, range_label = resolve_time_range(
         options.preset, options.since, options.until
@@ -256,7 +380,15 @@ def export_chats(
     out_root = os.path.abspath(options.out_dir)
     os.makedirs(out_root, exist_ok=True)
 
+    voice_enabled = bool(options.media.voice)
+    if voice_enabled and not is_silk_decoder_available():
+        raise RuntimeError("已开启语音导出，但当前环境缺少 SILK 解码库 pysilk-mod。")
+    preferred_voice_fmt = options.media.normalized_voice_format()
+    voice_subdir = MODALITY_SUBDIRS["voice"]
+    bundle_mode = bool(options.media.any_enabled)
+
     used_filenames: Dict[str, set] = {"私聊": set(), "群聊": set()}
+    used_merge_prefixes: set = set()
     index_rows: List[dict] = []
     merged_parts: List[str] = []
 
@@ -267,81 +399,185 @@ def export_chats(
     total_blocks = 0
     total_ts_emitted = 0
     total_collapsed_media = 0
-    total_bytes_written = 0
+    total_md_bytes = 0
+    total_exported_voices = 0
+    total_voice_bytes = 0
+    total_voice_failed = 0
+    used_voice_exts: set = set()
 
-    for idx, username in enumerate(usernames, 1):
-        display_title = session.name_map.get(username, username) or username
-        if progress_cb:
-            progress_cb(idx, total_target, display_title)
+    reader_cm = (
+        session.open_voice_reader()
+        if (voice_enabled and hasattr(session, "open_voice_reader"))
+        else None
+    )
 
-        parsed, is_group, display_title, cinfo = _build_parsed_messages(
-            session, username, since_ts, until_ts
-        )
-        if not parsed:
-            skipped_empty += 1
-            continue
+    def _run_export(voice_reader) -> None:
+        nonlocal skipped_empty, skipped_small
+        nonlocal total_raw_msgs, total_blocks, total_ts_emitted
+        nonlocal total_collapsed_media, total_md_bytes
+        nonlocal total_exported_voices, total_voice_bytes, total_voice_failed
 
-        md_text, st = render_chat_markdown(
-            chat_title=display_title,
-            chat_username=username,
-            contact_info=cinfo,
-            is_group=is_group,
-            messages=parsed,
-            self_nick=session.self_nick,
-            compression=options.compression,
-            merge_minutes=options.merge_minutes,
-        )
-        md_bytes = md_text.encode("utf-8")
-        if options.min_kb > 0 and len(md_bytes) < options.min_kb * 1024:
-            skipped_small += 1
-            continue
+        for idx, username in enumerate(usernames, 1):
+            display_title = session.name_map.get(username, username) or username
+            if progress_cb:
+                progress_cb(idx, total_target, display_title)
 
-        total_raw_msgs += st["raw_messages"]
-        total_blocks += st["blocks"]
-        total_ts_emitted += st["timestamps_emitted"]
-        total_collapsed_media += st["collapsed_media"]
-
-        if options.merge_single_file:
-            merged_parts.append(md_text)
-            index_rows.append({
-                "title": display_title,
-                "kind": "群聊" if is_group else ("企业微信" if "@openim" in username else "私聊"),
-                "rel_link": "",
-                "raw_messages": st["raw_messages"],
-                "blocks": st["blocks"],
-                "first_date": st["first_date"],
-                "last_date": st["last_date"],
-                "last_ts": st["last_ts"],
-                "size_kb": len(md_bytes) / 1024.0,
-            })
-        else:
+            is_group = username.endswith("@chatroom")
             subdir_name = "群聊" if is_group else "私聊"
-            subdir = os.path.join(out_root, subdir_name)
-            os.makedirs(subdir, exist_ok=True)
+            md5 = session.chats[username].md5 if username in session.chats else username[:6]
 
             base_fname = sanitize_filename(display_title, username)
-            fname = base_fname
-            md5 = session.chats[username].md5 if username in session.chats else username[:6]
-            if fname.lower() in used_filenames[subdir_name]:
-                fname = f"{base_fname}_{md5[:6]}"
-            used_filenames[subdir_name].add(fname.lower())
+            if options.merge_single_file:
+                fname = base_fname
+                if fname.lower() in used_merge_prefixes:
+                    fname = f"{base_fname}_{md5[:6]}"
+                used_merge_prefixes.add(fname.lower())
+                chat_bundle_dir = out_root
+                voice_dir = os.path.join(out_root, voice_subdir)
+                voice_prefix = sanitize_filename(fname, md5[:8])[:24]
+            else:
+                fname = base_fname
+                if fname.lower() in used_filenames[subdir_name]:
+                    fname = f"{base_fname}_{md5[:6]}"
+                used_filenames[subdir_name].add(fname.lower())
+                subdir = os.path.join(out_root, subdir_name)
+                if bundle_mode:
+                    chat_bundle_dir = os.path.join(subdir, fname)
+                    voice_dir = os.path.join(chat_bundle_dir, voice_subdir)
+                else:
+                    chat_bundle_dir = subdir
+                    voice_dir = ""
+                voice_prefix = ""
 
-            out_file = os.path.join(subdir, f"{fname}.md")
-            with open(out_file, "wb") as f:
-                f.write(md_bytes)
+            chat_voices = 0
+            chat_voice_bytes = 0
+            chat_voice_failed = 0
+            chat_voice_exts: set = set()
+            created_voice_files: List[str] = []
+            used_stems: set = set()
 
-            total_bytes_written += len(md_bytes)
-            index_rows.append({
-                "title": display_title,
-                "kind": "群聊" if is_group else ("企业微信" if "@openim" in username else "私聊"),
-                "rel_link": f"{subdir_name}/{fname}.md",
-                "raw_messages": st["raw_messages"],
-                "blocks": st["blocks"],
-                "first_date": st["first_date"],
-                "last_date": st["last_date"],
-                "last_ts": st["last_ts"],
-                "size_kb": len(md_bytes) / 1024.0,
-            })
+            def _export_one_voice(msg: RawMessage) -> Optional[str]:
+                nonlocal chat_voices, chat_voice_bytes, chat_voice_failed
+                if not voice_enabled or voice_reader is None:
+                    return None
+                blob = voice_reader.get_blob(msg.server_id, username, msg.local_id)
+                if not blob:
+                    return None
+                stem = build_voice_stem(
+                    msg.create_time, msg.server_id, msg.local_id, prefix=voice_prefix
+                )
+                if stem in used_stems:
+                    stem = f"{stem}_{len(used_stems) + 1}"
+                used_stems.add(stem)
+                try:
+                    v_fname, actual_ext, v_bytes = export_voice_blob(
+                        blob,
+                        voice_dir,
+                        stem,
+                        preferred_format=preferred_voice_fmt,
+                        sample_rate=options.media.voice_sample_rate,
+                    )
+                    created_voice_files.append(os.path.join(voice_dir, v_fname))
+                    chat_voices += 1
+                    chat_voice_bytes += v_bytes
+                    chat_voice_exts.add(actual_ext)
+                    return f"{voice_subdir}/{urllib.parse.quote(v_fname)}"
+                except Exception:
+                    chat_voice_failed += 1
+                    return None
+
+            parsed, is_group, display_title, cinfo, _voice_total = _build_parsed_messages(
+                session,
+                username,
+                since_ts,
+                until_ts,
+                voice_link_resolver=_export_one_voice if voice_enabled else None,
+            )
+            if not parsed:
+                _cleanup_created_files(created_voice_files, [voice_dir, chat_bundle_dir] if bundle_mode and not options.merge_single_file else [voice_dir])
+                skipped_empty += 1
+                continue
+
+            extra_meta: List[str] = []
+            if chat_voices > 0:
+                exts_label = "/".join(sorted(e.upper() for e in chat_voice_exts))
+                extra_meta.append(
+                    f"语音附件：已导出 {chat_voices} 条音频至 `{voice_subdir}/`（{exts_label}，{chat_voice_bytes / 1024:.1f} KB）"
+                )
+
+            md_text, st = render_chat_markdown(
+                chat_title=display_title,
+                chat_username=username,
+                contact_info=cinfo,
+                is_group=is_group,
+                messages=parsed,
+                self_nick=session.self_nick,
+                compression=options.compression,
+                merge_minutes=options.merge_minutes,
+                extra_meta_lines=extra_meta,
+            )
+            md_bytes = md_text.encode("utf-8")
+            if options.min_kb > 0 and len(md_bytes) < options.min_kb * 1024:
+                _cleanup_created_files(
+                    created_voice_files,
+                    [voice_dir, chat_bundle_dir] if bundle_mode and not options.merge_single_file else [voice_dir],
+                )
+                skipped_small += 1
+                continue
+
+            total_raw_msgs += st["raw_messages"]
+            total_blocks += st["blocks"]
+            total_ts_emitted += st["timestamps_emitted"]
+            total_collapsed_media += st["collapsed_media"]
+            total_exported_voices += chat_voices
+            total_voice_bytes += chat_voice_bytes
+            total_voice_failed += chat_voice_failed
+            used_voice_exts.update(chat_voice_exts)
+
+            if options.merge_single_file:
+                merged_parts.append(md_text)
+                index_rows.append({
+                    "title": display_title,
+                    "kind": "群聊" if is_group else ("企业微信" if "@openim" in username else "私聊"),
+                    "rel_link": "",
+                    "raw_messages": st["raw_messages"],
+                    "blocks": st["blocks"],
+                    "voices": chat_voices,
+                    "first_date": st["first_date"],
+                    "last_date": st["last_date"],
+                    "last_ts": st["last_ts"],
+                    "size_kb": len(md_bytes) / 1024.0,
+                })
+            else:
+                os.makedirs(chat_bundle_dir, exist_ok=True)
+                out_file = os.path.join(chat_bundle_dir, f"{fname}.md")
+                with open(out_file, "wb") as f:
+                    f.write(md_bytes)
+
+                total_md_bytes += len(md_bytes)
+                rel_link = (
+                    f"{subdir_name}/{fname}/{fname}.md"
+                    if bundle_mode
+                    else f"{subdir_name}/{fname}.md"
+                )
+                index_rows.append({
+                    "title": display_title,
+                    "kind": "群聊" if is_group else ("企业微信" if "@openim" in username else "私聊"),
+                    "rel_link": rel_link,
+                    "raw_messages": st["raw_messages"],
+                    "blocks": st["blocks"],
+                    "voices": chat_voices,
+                    "first_date": st["first_date"],
+                    "last_date": st["last_date"],
+                    "last_ts": st["last_ts"],
+                    "size_kb": len(md_bytes) / 1024.0,
+                })
+
+    if reader_cm is not None:
+        with reader_cm as vr:
+            _run_export(vr)
+    else:
+        _run_export(None)
 
     merged_file_path = None
     index_path = None
@@ -352,43 +588,68 @@ def export_chats(
     if options.merge_single_file and merged_parts:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         merged_file_path = os.path.join(out_root, f"微信聊天记录合并_{stamp}.md")
+        voice_hdr = (
+            f" | 导出语音：**{total_exported_voices:,}** 条（`{voice_subdir}/`，{total_voice_bytes / 1024 / 1024:.2f} MB）"
+            if total_exported_voices > 0
+            else ""
+        )
         header = (
             f"# 微信聊天记录合并导出\n\n"
             f"> 导出时间：{now_str} | 时间跨度：{range_label} | 压缩模式：`{options.compression}`\n"
-            f"> 共包含 **{len(merged_parts)}** 个会话、**{total_raw_msgs:,}** 条消息 → **{total_blocks:,}** 个发言块\n\n---\n\n"
+            f"> 共包含 **{len(merged_parts)}** 个会话、**{total_raw_msgs:,}** 条消息 → **{total_blocks:,}** 个发言块{voice_hdr}\n\n---\n\n"
         )
         merged_bytes = (header + "\n---\n\n".join(merged_parts)).encode("utf-8")
         with open(merged_file_path, "wb") as f:
             f.write(merged_bytes)
-        total_bytes_written = len(merged_bytes)
+        total_md_bytes = len(merged_bytes)
     elif options.generate_index and index_rows:
         index_rows.sort(key=lambda x: (-x["raw_messages"], -x["last_ts"]))
         min_note = f" | 体积过滤：≥ {options.min_kb:g} KB" if options.min_kb > 0 else ""
+        voice_note = (
+            f" | 多模态导出：语音 **{total_exported_voices:,}** 条（{total_voice_bytes / 1024 / 1024:.2f} MB）"
+            if voice_enabled
+            else ""
+        )
         idx_lines = [
             "# 微信聊天记录导出索引",
             "",
             f"- **导出时间**：{now_str}",
             f"- **账号**：{session.self_nick} (`{session.self_wxid}`)",
-            f"- **时间跨度**：{range_label} | **压缩模式**：`{options.compression}`（合并窗口 {options.merge_minutes} 分钟）{min_note}",
+            f"- **时间跨度**：{range_label} | **压缩模式**：`{options.compression}`（合并窗口 {options.merge_minutes} 分钟）{min_note}{voice_note}",
             f"- **统计总览**：导出 **{len(index_rows)}** 个会话、**{total_raw_msgs:,}** 条原始消息 → "
             f"压缩为 **{total_blocks:,}** 个发言块（减少 **{block_ratio:.1f}%** 用户名重复），"
             f"保留 **{total_ts_emitted:,}** 个时间戳（减少 **{ts_ratio:.1f}%** 重复），"
-            f"折叠连发媒体 **{total_collapsed_media:,}** 条，总大小 **{total_bytes_written / 1024 / 1024:.2f} MB**",
+            f"折叠连发媒体 **{total_collapsed_media:,}** 条，Markdown 大小 **{total_md_bytes / 1024 / 1024:.2f} MB**",
             "",
-            "| # | 会话名称 | 类型 | 消息数 | 发言块 | 时间跨度 | 大小 | 文件 |",
-            "|---:|---|---|---:|---:|---|---:|---|",
         ]
+        if voice_enabled:
+            idx_lines.extend([
+                "| # | 会话名称 | 类型 | 消息数 | 发言块 | 导出语音 | 时间跨度 | MD 大小 | 文件 |",
+                "|---:|---|---|---:|---:|---:|---|---:|---|",
+            ])
+        else:
+            idx_lines.extend([
+                "| # | 会话名称 | 类型 | 消息数 | 发言块 | 时间跨度 | 大小 | 文件 |",
+                "|---:|---|---|---:|---:|---|---:|---|",
+            ])
         for i, r in enumerate(index_rows, 1):
             esc_title = r["title"].replace("|", "\\|")
             url_link = urllib.parse.quote(r["rel_link"], safe="/")
-            idx_lines.append(
-                f"| {i} | {esc_title} | {r['kind']} | {r['raw_messages']:,} | {r['blocks']:,} | "
-                f"{r['first_date']} ~ {r['last_date']} | {r['size_kb']:.1f} KB | [打开]({url_link}) |"
-            )
+            if voice_enabled:
+                idx_lines.append(
+                    f"| {i} | {esc_title} | {r['kind']} | {r['raw_messages']:,} | {r['blocks']:,} | "
+                    f"{r['voices']:,} | {r['first_date']} ~ {r['last_date']} | {r['size_kb']:.1f} KB | [打开]({url_link}) |"
+                )
+            else:
+                idx_lines.append(
+                    f"| {i} | {esc_title} | {r['kind']} | {r['raw_messages']:,} | {r['blocks']:,} | "
+                    f"{r['first_date']} ~ {r['last_date']} | {r['size_kb']:.1f} KB | [打开]({url_link}) |"
+                )
         index_path = os.path.join(out_root, "INDEX.md")
         with open(index_path, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(idx_lines) + "\n")
 
+    total_bytes_written = total_md_bytes + total_voice_bytes
     return {
         "out_dir": out_root,
         "index_path": index_path,
@@ -403,6 +664,11 @@ def export_chats(
         "collapsed_media": total_collapsed_media,
         "username_reduction_pct": round(block_ratio, 1),
         "timestamp_reduction_pct": round(ts_ratio, 1),
+        "md_bytes": total_md_bytes,
+        "exported_voices": total_exported_voices,
+        "voice_bytes": total_voice_bytes,
+        "voice_failed": total_voice_failed,
+        "voice_formats": sorted(used_voice_exts),
         "total_bytes": total_bytes_written,
         "elapsed_sec": round(time.time() - t0, 2),
     }

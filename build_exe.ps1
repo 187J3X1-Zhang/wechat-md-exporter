@@ -59,6 +59,7 @@ if (Test-Path $CondaLibBin) {
     --name "WeChatMDExporter" `
     --paths "src" `
     --add-data "src\wechat_md_exporter\web\index.html;wechat_md_exporter\web" `
+    --collect-all "pysilk" `
     --hidden-import "tkinter" `
     --hidden-import "tkinter.filedialog" `
     --exclude-module "numpy" `

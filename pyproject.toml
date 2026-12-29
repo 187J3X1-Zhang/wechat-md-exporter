@@ -1,16 +1,17 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "wechat-md-exporter"
-version = "1.0.0"
-description = "Local-first Windows WeChat 4.x chat history exporter and smart Markdown compressor with Web UI & CLI"
+version = "2.0.0"
+description = "Local-first Windows WeChat 4.x chat history & multimodal voice exporter with smart Markdown compression, Web UI & CLI"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
     "zstandard>=0.22.0",
+    "pysilk-mod>=1.7.0",
 ]
 
 [project.optional-dependencies]

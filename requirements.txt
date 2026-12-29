@@ -1,1 +1,2 @@
 zstandard>=0.22.0
+pysilk-mod>=1.7.0

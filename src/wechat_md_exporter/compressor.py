@@ -1,4 +1,4 @@
-"""聊天记录 Markdown 压缩引擎与旧版未压缩 Markdown 兼容压缩器。
+"""聊天记录 Markdown 智能压缩引擎。
 
 支持三档压缩模式（compact / extreme / light）：
 - compact（紧凑，默认）：按日期分节，同人 N 分钟内（默认 5 分钟、单块上限 15 分钟）
@@ -23,9 +23,6 @@ WIN_RESERVED_NAMES = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
-
-_ESC_RE = re.compile(r"\\([\[\]\-\+\.\_\~\*\#\!\(\)\{\}\`])")
-_STANDALONE_EMOJI_RE = re.compile(r"^\[[^\[\]\n]{1,12}\]$")
 
 
 def sanitize_filename(name: str, fallback: str) -> str:
@@ -77,8 +74,7 @@ def render_chat_markdown(
     self_nick: str,
     compression: str = "compact",
     merge_minutes: int = 5,
-    custom_roles_line: Optional[str] = None,
-    preserve_sender_names: bool = False,
+    extra_meta_lines: Optional[List[str]] = None,
 ) -> Tuple[str, dict]:
     """将标准化消息列表渲染并压缩为 Markdown 字符串，返回 (md_text, stats)。
 
@@ -134,10 +130,7 @@ def render_chat_markdown(
     alias_notes: List[str] = []
     sender_display_cache: Dict[str, str] = {}
 
-    if preserve_sender_names:
-        if custom_roles_line:
-            alias_notes.append(custom_roles_line)
-    elif not is_group:
+    if not is_group:
         peer_label, _ = _short_label(chat_title, is_group=False)
         if peer_label == "我":
             peer_label = "对方"
@@ -158,8 +151,6 @@ def render_chat_markdown(
     def resolve_label(m: dict) -> str:
         if m["kind"] == "system":
             return "__SYS__"
-        if preserve_sender_names:
-            return m["sender"]
         if m["sender"] == "我":
             return "我"
         if not is_group:
@@ -242,6 +233,9 @@ def render_chat_markdown(
     )
     if alias_notes:
         out_lines.append(f"> 角色：{'，'.join(alias_notes)}")
+    for extra in (extra_meta_lines or []):
+        if extra:
+            out_lines.append(f"> {extra}")
     out_lines.append("")
 
     ts_emitted = 0
@@ -319,219 +313,3 @@ def render_chat_markdown(
         "last_ts": filtered[-1]["ts"],
         "bytes": md_bytes,
     }
-
-
-# =============================================================================
-# 旧版未压缩 Markdown / TXT 聊天记录解析与压缩
-# =============================================================================
-_DATE_H2_RE = re.compile(r"^##\s+(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\s*$")
-# 格式 A: **角色** · 08:26:41  (或 **角色** · 08:26)
-_FMT_A_RE = re.compile(r"^\*\*(.+?)\*\*\s*[·•\-—]\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*$")
-# 格式 B: 2026-04-17 08:26:41 角色  / [2026-04-17 08:26:41] 角色: / ### 2026-04-17 08:26:41 - 角色
-_FMT_B_RE = re.compile(
-    r"^(?:#{2,4}\s+)?\[?(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\s+(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*(?:[-—·:]\s*)?(.+?)[：:]?\s*$"
-)
-# 格式 C: **角色** (2026-04-17 08:26:41) / 角色  2026-04-17 08:26:41 / ### 角色 (2026-04-17 08:26:41)
-_FMT_C_RE = re.compile(
-    r"^(?:#{2,4}\s+)?\*?\*?(.+?)\*?\*?\s*[(\[（\s]+(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\s+(\d{1,2}:\d{2}(?::\d{2})?)[)\]）]?\s*$"
-)
-
-
-def _unesc_md(s: str) -> str:
-    return _ESC_RE.sub(r"\1", s)
-
-
-def _norm_dt_ts(d_raw: str, t_raw: str) -> int:
-    d_norm = d_raw.replace("/", "-").replace(".", "-")
-    parts = d_norm.split("-")
-    d_norm = f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
-    t_parts = t_raw.split(":")
-    if len(t_parts) == 2:
-        t_norm = f"{int(t_parts[0]):02d}:{int(t_parts[1]):02d}:00"
-    else:
-        t_norm = f"{int(t_parts[0]):02d}:{int(t_parts[1]):02d}:{int(t_parts[2]):02d}"
-    dt = datetime.datetime.strptime(f"{d_norm} {t_norm}", "%Y-%m-%d %H:%M:%S")
-    return int(dt.timestamp())
-
-
-def parse_legacy_markdown(raw_text: str, default_title: str = "聊天记录") -> Tuple[dict, List[dict]]:
-    """自动识别并解析常见旧版微信导出 Markdown / TXT 聊天记录。
-
-    返回 (meta, messages)：
-      meta: {"title": str, "username": str, "format": str, "speakers": List[str]}
-      messages: [{"ts": int, "sender": str, "text": str, "kind": str}, ...]
-    """
-    lines = raw_text.splitlines()
-    title = default_title
-    username = ""
-    for ln in lines[:15]:
-        if ln.startswith("# "):
-            title = _unesc_md(ln[2:].strip()) or default_title
-        m_u = re.search(r"(?:会话|微信号|ID)[：:]\s*([^\s|]+)", ln)
-        if m_u:
-            username = _unesc_md(m_u.group(1).strip("` "))
-
-    raw_items: List[Tuple[str, str, str, List[str]]] = []
-    cur_date: Optional[str] = None
-    cur: Optional[Tuple[str, str, str, List[str]]] = None
-    detected_fmt = ""
-
-    for ln in lines:
-        md = _DATE_H2_RE.match(ln)
-        if md:
-            cur_date = md.group(1)
-            continue
-
-        ma = _FMT_A_RE.match(ln)
-        if ma and cur_date:
-            if cur is not None:
-                raw_items.append(cur)
-            cur = (cur_date, _unesc_md(ma.group(1).strip()), ma.group(2), [])
-            detected_fmt = detected_fmt or "date-h2+bold-dot"
-            continue
-
-        mb = _FMT_B_RE.match(ln)
-        if mb and not ln.startswith("> "):
-            sender_cand = _unesc_md(mb.group(3).strip(" *`"))
-            if sender_cand and len(sender_cand) <= 60:
-                if cur is not None:
-                    raw_items.append(cur)
-                cur = (mb.group(1), sender_cand, mb.group(2), [])
-                detected_fmt = detected_fmt or "datetime-prefix"
-                continue
-
-        mc = _FMT_C_RE.match(ln)
-        if mc and not ln.startswith("> "):
-            sender_cand = _unesc_md(mc.group(1).strip(" *`"))
-            if sender_cand and len(sender_cand) <= 60:
-                if cur is not None:
-                    raw_items.append(cur)
-                cur = (mc.group(2), sender_cand, mc.group(3), [])
-                detected_fmt = detected_fmt or "sender-datetime"
-                continue
-
-        if cur is not None:
-            cur[3].append(ln)
-
-    if cur is not None:
-        raw_items.append(cur)
-
-    if not raw_items:
-        raise ValueError(
-            "未能识别该文件的聊天记录格式。支持 `## YYYY-MM-DD` + `**角色** · HH:MM:SS`、"
-            "`YYYY-MM-DD HH:MM:SS 角色` 或 `**角色** (YYYY-MM-DD HH:MM:SS)` 等常见导出格式。"
-        )
-
-    messages: List[dict] = []
-    speakers_seen: List[str] = []
-    speakers_set = set()
-
-    for d_str, speaker, t_str, body_lines in raw_items:
-        while body_lines and not body_lines[0].strip():
-            body_lines.pop(0)
-        while body_lines and not body_lines[-1].strip():
-            body_lines.pop()
-        if not body_lines:
-            continue
-
-        ts = _norm_dt_ts(d_str, t_str)
-
-        if body_lines[0].startswith("> 引用"):
-            q_lines = []
-            idx = 0
-            while idx < len(body_lines) and body_lines[idx].startswith(">"):
-                q_lines.append(body_lines[idx].lstrip(">").strip())
-                idx += 1
-            q_raw = one_line(_unesc_md(" ".join(q_lines)))
-            m_q = re.match(r"^引用\s+([^：:]+)[：:]\s*(.*)$", q_raw)
-            if m_q:
-                q_who = m_q.group(1).strip()
-                q_txt = one_line(m_q.group(2), 60)
-                quote_prefix = f"「引用 {q_who}: {q_txt}」"
-            else:
-                quote_prefix = f"「{one_line(q_raw, 65)}」"
-            rest_lines = [_unesc_md(l.rstrip()) for l in body_lines[idx:]]
-            while rest_lines and not rest_lines[0].strip():
-                rest_lines.pop(0)
-            reply = "\n".join(rest_lines).strip()
-            text = f"{quote_prefix} {reply}" if reply else quote_prefix
-            kind = "text"
-        else:
-            text = "\n".join(_unesc_md(l.rstrip()) for l in body_lines).strip()
-            if text.startswith(("[系统]", "[拍一拍]")):
-                kind = "system"
-            elif _STANDALONE_EMOJI_RE.match(text):
-                kind = "media"
-            else:
-                kind = "text"
-
-        if speaker not in speakers_set:
-            speakers_set.add(speaker)
-            speakers_seen.append(speaker)
-        messages.append({"ts": ts, "sender": speaker, "text": text, "kind": kind})
-
-    return {
-        "title": title,
-        "username": username,
-        "format": detected_fmt,
-        "speakers": speakers_seen,
-    }, messages
-
-
-def compress_legacy_markdown(
-    raw_text: str,
-    default_title: str = "聊天记录",
-    compression: str = "compact",
-    merge_minutes: int = 5,
-    since_ts: Optional[int] = None,
-    until_ts: Optional[int] = None,
-) -> Tuple[str, dict]:
-    """压缩已导出的旧版未压缩 Markdown 聊天记录，返回 (compressed_md, stats)。"""
-    meta, messages = parse_legacy_markdown(raw_text, default_title=default_title)
-    total_before_filter = len(messages)
-
-    if since_ts is not None:
-        messages = [m for m in messages if m["ts"] >= since_ts]
-    if until_ts is not None:
-        messages = [m for m in messages if m["ts"] <= until_ts]
-
-    if not messages:
-        raise ValueError("所选时间范围内没有任何消息记录。")
-
-    is_group = len(meta["speakers"]) > 2
-    roles_line = "、".join(f"`{s}`" for s in meta["speakers"][:12])
-    if len(meta["speakers"]) > 12:
-        roles_line += f" 等共 {len(meta['speakers'])} 人"
-
-    md_text, st = render_chat_markdown(
-        chat_title=meta["title"],
-        chat_username=meta["username"],
-        contact_info={},
-        is_group=is_group,
-        messages=messages,
-        self_nick="我",
-        compression=compression,
-        merge_minutes=merge_minutes,
-        custom_roles_line=roles_line,
-        preserve_sender_names=True,
-    )
-
-    src_bytes = len(raw_text.encode("utf-8"))
-    dst_bytes = st["bytes"]
-    src_lines = len(raw_text.splitlines())
-    dst_lines = len(md_text.splitlines())
-
-    st.update({
-        "title": meta["title"],
-        "detected_format": meta["format"],
-        "total_in_file": total_before_filter,
-        "src_bytes": src_bytes,
-        "dst_bytes": dst_bytes,
-        "src_lines": src_lines,
-        "dst_lines": dst_lines,
-        "size_reduction_pct": round((1 - dst_bytes / src_bytes) * 100, 1) if src_bytes else 0.0,
-        "line_reduction_pct": round((1 - dst_lines / src_lines) * 100, 1) if src_lines else 0.0,
-        "username_reduction_pct": round((1 - st["blocks"] / st["raw_messages"]) * 100, 1) if st["raw_messages"] else 0.0,
-        "timestamp_reduction_pct": round((1 - st["timestamps_emitted"] / st["raw_messages"]) * 100, 1) if st["raw_messages"] else 0.0,
-    })
-    return md_text, st

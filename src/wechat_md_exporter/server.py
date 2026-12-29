@@ -1,17 +1,15 @@
 """本地离线 Web UI 服务（仅监听 127.0.0.1，带随机 Token 防跨站访问）。
 
 提供：
-- 微信 4.x 数据库自动探测、连接、刷新与会话列表查询
-- 单会话按当前时间跨度与压缩配置的实时 Markdown 预览
-- 后台异步导出任务 + 进度轮询
-- 旧版未压缩 Markdown 聊天记录预览与批量压缩
-- Windows 原生文件夹/文件选择对话框及一键打开输出目录
+- 微信 4.x 数据库自动探测、连接、刷新与会话列表查询（含语音库就绪状态）
+- 单会话按当前时间跨度、压缩配置与语音导出开关的实时 Markdown 预览
+- 后台异步导出任务 + 进度轮询（通过会话引用计数防止刷新/退出与导出任务竞态）
+- Windows 原生文件夹选择对话框及一键打开输出目录
 """
 
 from __future__ import annotations
 
 import atexit
-import datetime
 import json
 import os
 import secrets
@@ -23,16 +21,15 @@ import uuid
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from . import __app_name__, __version__
-from .compressor import compress_legacy_markdown
 from .exporter import ExportOptions, export_chats, preview_chat, resolve_time_range
+from .media import MediaExportOptions, is_ffmpeg_available, is_silk_decoder_available
 from .wechat4 import WeChatDataSession, detect_db_storages, find_weixin_pids
 
 
 def _locate_web_index() -> str:
-    # 兼容 PyInstaller 打包后的 _MEIPASS 路径与正常源码包路径
     candidates = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
@@ -81,42 +78,16 @@ def _pick_folder_dialog(initial_dir: str = "") -> str:
     return os.path.normpath(result[0]) if result[0] else ""
 
 
-def _pick_files_dialog(initial_dir: str = "") -> List[str]:
-    """在独立线程调用 Windows 原生多文件选择框。"""
-    result: List[str] = []
-
-    def _run():
-        try:
-            import tkinter as tk
-            from tkinter import filedialog
-
-            root = tk.Tk()
-            root.withdraw()
-            root.attributes("-topmost", True)
-            chosen = filedialog.askopenfilenames(
-                initialdir=initial_dir if initial_dir and os.path.isdir(initial_dir) else os.path.expanduser("~"),
-                title="选择旧版未压缩聊天记录（支持多选）",
-                filetypes=[("Markdown / 文本文件", "*.md *.txt"), ("所有文件", "*.*")],
-                parent=root,
-            )
-            root.destroy()
-            result.extend(os.path.normpath(p) for p in (chosen or []))
-        except Exception:
-            pass
-
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    t.join(timeout=180)
-    return result
-
-
 class AppState:
-    """服务端全局共享状态（线程安全）。"""
+    """服务端全局共享状态（线程安全，带会话引用计数防止并发清理竞态）。"""
 
     def __init__(self, initial_db_dir: Optional[str] = None, default_out_dir: Optional[str] = None) -> None:
         self.token = secrets.token_urlsafe(24)
         self.lock = threading.RLock()
         self.session: Optional[WeChatDataSession] = None
+        self._session_refs: Dict[int, int] = {}
+        self._retired_sessions: Dict[int, WeChatDataSession] = {}
+        self._closing: bool = False
         self.initial_db_dir = initial_db_dir
         self.default_out_dir = os.path.abspath(default_out_dir or _default_output_dir())
         self.load_status: str = "idle"  # idle | loading | ready | error
@@ -125,14 +96,69 @@ class AppState:
         self.jobs: Dict[str, dict] = {}
         self.server: Optional[ThreadingHTTPServer] = None
 
-    def close(self) -> None:
+    def acquire_session(self) -> Optional[WeChatDataSession]:
+        """获取当前会话快照并递增引用计数，保证使用期间临时解密目录不被提前删除。"""
         with self.lock:
-            if self.session is not None:
-                self.session.close()
-                self.session = None
+            sess = self.session
+            if sess is None or self._closing:
+                return None
+            sid = id(sess)
+            self._session_refs[sid] = self._session_refs.get(sid, 0) + 1
+            return sess
+
+    def release_session(self, sess: Optional[WeChatDataSession]) -> None:
+        """释放会话引用；若该会话已被替换或服务正在关闭且无残留引用，则立即清理其临时文件。"""
+        if sess is None:
+            return
+        to_close: Optional[WeChatDataSession] = None
+        with self.lock:
+            sid = id(sess)
+            cnt = self._session_refs.get(sid, 0) - 1
+            if cnt > 0:
+                self._session_refs[sid] = cnt
+                return
+            self._session_refs.pop(sid, None)
+            if sid in self._retired_sessions:
+                to_close = self._retired_sessions.pop(sid)
+        if to_close is not None:
+            to_close.close()
+
+    def _retire_current_locked(self) -> Optional[WeChatDataSession]:
+        old = self.session
+        self.session = None
+        if old is None:
+            return None
+        sid = id(old)
+        if self._session_refs.get(sid, 0) > 0:
+            self._retired_sessions[sid] = old
+            return None
+        return old
+
+    def close(self, force: bool = False) -> None:
+        """安全关闭全部会话。force=True 时用于进程退出收尾，立即清理全部临时目录。"""
+        to_close: List[WeChatDataSession] = []
+        with self.lock:
+            self._closing = True
+            old = self._retire_current_locked()
+            if old is not None:
+                to_close.append(old)
+            if force:
+                to_close.extend(self._retired_sessions.values())
+                self._retired_sessions.clear()
+                self._session_refs.clear()
+            else:
+                # 清理引用计数已归零的退役会话
+                ready_sids = [
+                    sid for sid in self._retired_sessions if self._session_refs.get(sid, 0) <= 0
+                ]
+                for sid in ready_sids:
+                    to_close.append(self._retired_sessions.pop(sid))
+        for sess in to_close:
+            sess.close()
 
     def connect_session(self, db_dir: Optional[str] = None) -> dict:
         with self.lock:
+            self._closing = False
             self.load_status = "loading"
             self.load_error = ""
             self.load_message = "正在初始化..."
@@ -144,13 +170,16 @@ class AppState:
                     self.load_message = msg
 
             new_sess.load(progress_cb=_cb)
+            to_close: Optional[WeChatDataSession] = None
             with self.lock:
-                if self.session is not None:
-                    self.session.close()
+                to_close = self._retire_current_locked()
                 self.session = new_sess
                 self.load_status = "ready"
                 self.load_message = "就绪"
-                return self.get_status_dict()
+                status_dict = self.get_status_dict()
+            if to_close is not None:
+                to_close.close()
+            return status_dict
         except Exception as exc:
             with self.lock:
                 self.load_status = "error"
@@ -163,31 +192,7 @@ class AppState:
             storages = detect_db_storages()
             pids = find_weixin_pids()
             sess = self.session
-            if sess is not None:
-                counts = {"private": 0, "group": 0, "openim": 0, "system": 0}
-                total_msgs = 0
-                for c in sess.chats.values():
-                    counts[c.category] = counts.get(c.category, 0) + 1
-                    total_msgs += c.message_count
-                return {
-                    "app_name": __app_name__,
-                    "version": __version__,
-                    "status": self.load_status,
-                    "message": self.load_message,
-                    "error": self.load_error,
-                    "weixin_running": bool(pids),
-                    "detected_storages": storages,
-                    "default_out_dir": self.default_out_dir,
-                    "connected": True,
-                    "db_dir": sess.db_dir,
-                    "account": sess.account,
-                    "wxid": sess.self_wxid,
-                    "self_nick": sess.self_nick,
-                    "total_chats": len(sess.chats),
-                    "total_messages": total_msgs,
-                    "counts": counts,
-                }
-            return {
+            base = {
                 "app_name": __app_name__,
                 "version": __version__,
                 "status": self.load_status,
@@ -196,6 +201,30 @@ class AppState:
                 "weixin_running": bool(pids),
                 "detected_storages": storages,
                 "default_out_dir": self.default_out_dir,
+                "silk_decoder_available": is_silk_decoder_available(),
+                "ffmpeg_available": is_ffmpeg_available(),
+            }
+            if sess is not None:
+                counts = {"private": 0, "group": 0, "openim": 0, "system": 0}
+                total_msgs = 0
+                for c in sess.chats.values():
+                    counts[c.category] = counts.get(c.category, 0) + 1
+                    total_msgs += c.message_count
+                base.update({
+                    "connected": True,
+                    "db_dir": sess.db_dir,
+                    "account": sess.account,
+                    "wxid": sess.self_wxid,
+                    "self_nick": sess.self_nick,
+                    "total_chats": len(sess.chats),
+                    "total_messages": total_msgs,
+                    "counts": counts,
+                    "voice_db_ready": bool(getattr(sess, "voice_db_ready", False)),
+                    "voice_count": int(getattr(sess, "voice_count", 0)),
+                    "missing_media_dbs": list(getattr(sess, "missing_media_dbs", [])),
+                })
+                return base
+            base.update({
                 "connected": False,
                 "db_dir": self.initial_db_dir or (storages[0]["db_dir"] if storages else ""),
                 "account": "",
@@ -204,7 +233,11 @@ class AppState:
                 "total_chats": 0,
                 "total_messages": 0,
                 "counts": {"private": 0, "group": 0, "openim": 0, "system": 0},
-            }
+                "voice_db_ready": False,
+                "voice_count": 0,
+                "missing_media_dbs": [],
+            })
+            return base
 
 
 def _make_handler(state: AppState, html_template: str):
@@ -214,7 +247,6 @@ def _make_handler(state: AppState, html_template: str):
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
-            # 保持控制台安静整洁
             pass
 
         def _send_json(self, payload: Any, status: int = 200) -> None:
@@ -237,8 +269,8 @@ def _make_handler(state: AppState, html_template: str):
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0:
                 return {}
-            if length > 64 * 1024 * 1024:
-                raise ValueError("请求体过大（上限 64 MB）")
+            if length > 16 * 1024 * 1024:
+                raise ValueError("请求体过大（上限 16 MB）")
             raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8"))
 
@@ -265,12 +297,14 @@ def _make_handler(state: AppState, html_template: str):
                     return
 
                 if path == "/api/chats":
-                    with state.lock:
-                        sess = state.session
-                        if sess is None:
-                            self._send_json({"chats": [], "connected": False})
-                            return
+                    sess = state.acquire_session()
+                    if sess is None:
+                        self._send_json({"chats": [], "connected": False})
+                        return
+                    try:
                         chats = [c.to_dict() for c in sess.chats.values()]
+                    finally:
+                        state.release_session(sess)
                     chats.sort(key=lambda x: (-x["message_count"], -x["last_ts"]))
                     self._send_json({"chats": chats, "connected": True})
                     return
@@ -306,51 +340,64 @@ def _make_handler(state: AppState, html_template: str):
                     return
 
                 if path == "/api/preview":
-                    with state.lock:
-                        sess = state.session
-                        if sess is None:
-                            self._send_json({"error": "请先连接微信数据库"}, status=400)
-                            return
-                    username = (body.get("username") or "").strip()
-                    if not username:
-                        self._send_json({"error": "缺少会话 username"}, status=400)
+                    sess = state.acquire_session()
+                    if sess is None:
+                        self._send_json({"error": "请先连接微信数据库"}, status=400)
                         return
-                    opts = ExportOptions(
-                        compression=body.get("compression") or "compact",
-                        merge_minutes=int(body.get("merge_minutes") or 5),
-                        preset=body.get("preset") or "all",
-                        since=(body.get("since") or "").strip() or None,
-                        until=(body.get("until") or "").strip() or None,
-                    )
-                    max_msgs = int(body.get("max_messages") or 250)
-                    res = preview_chat(sess, username, opts, max_messages=max_msgs)
-                    self._send_json(res)
+                    try:
+                        username = (body.get("username") or "").strip()
+                        if not username:
+                            self._send_json({"error": "缺少会话 username"}, status=400)
+                            return
+                        opts = ExportOptions(
+                            compression=body.get("compression") or "compact",
+                            merge_minutes=int(body.get("merge_minutes") or 5),
+                            preset=body.get("preset") or "all",
+                            since=(body.get("since") or "").strip() or None,
+                            until=(body.get("until") or "").strip() or None,
+                            media=MediaExportOptions(
+                                voice=bool(body.get("export_voice", False)),
+                                voice_format=(body.get("voice_format") or "wav").strip().lower(),
+                            ),
+                        )
+                        max_msgs = int(body.get("max_messages") or 250)
+                        res = preview_chat(sess, username, opts, max_messages=max_msgs)
+                        self._send_json(res)
+                    finally:
+                        state.release_session(sess)
                     return
 
                 if path == "/api/export":
-                    with state.lock:
-                        sess = state.session
-                        if sess is None:
-                            self._send_json({"error": "请先连接微信数据库"}, status=400)
-                            return
-                    usernames = [str(u) for u in (body.get("usernames") or []) if str(u).strip()]
-                    if not usernames:
-                        self._send_json({"error": "请至少勾选 1 个会话"}, status=400)
+                    sess = state.acquire_session()
+                    if sess is None:
+                        self._send_json({"error": "请先连接微信数据库"}, status=400)
                         return
-                    out_dir = (body.get("out_dir") or "").strip() or state.default_out_dir
-                    opts = ExportOptions(
-                        out_dir=out_dir,
-                        compression=body.get("compression") or "compact",
-                        merge_minutes=int(body.get("merge_minutes") or 5),
-                        preset=body.get("preset") or "all",
-                        since=(body.get("since") or "").strip() or None,
-                        until=(body.get("until") or "").strip() or None,
-                        min_kb=float(body.get("min_kb") or 0.0),
-                        generate_index=bool(body.get("generate_index", True)),
-                        merge_single_file=bool(body.get("merge_single_file", False)),
-                    )
-                    # 提前校验日期范围合法性
-                    resolve_time_range(opts.preset, opts.since, opts.until)
+                    try:
+                        usernames = [str(u) for u in (body.get("usernames") or []) if str(u).strip()]
+                        if not usernames:
+                            state.release_session(sess)
+                            self._send_json({"error": "请至少勾选 1 个会话"}, status=400)
+                            return
+                        out_dir = (body.get("out_dir") or "").strip() or state.default_out_dir
+                        opts = ExportOptions(
+                            out_dir=out_dir,
+                            compression=body.get("compression") or "compact",
+                            merge_minutes=int(body.get("merge_minutes") or 5),
+                            preset=body.get("preset") or "all",
+                            since=(body.get("since") or "").strip() or None,
+                            until=(body.get("until") or "").strip() or None,
+                            min_kb=float(body.get("min_kb") or 0.0),
+                            generate_index=bool(body.get("generate_index", True)),
+                            merge_single_file=bool(body.get("merge_single_file", False)),
+                            media=MediaExportOptions(
+                                voice=bool(body.get("export_voice", False)),
+                                voice_format=(body.get("voice_format") or "wav").strip().lower(),
+                            ),
+                        )
+                        resolve_time_range(opts.preset, opts.since, opts.until)
+                    except Exception:
+                        state.release_session(sess)
+                        raise
 
                     job_id = uuid.uuid4().hex[:12]
                     with state.lock:
@@ -381,120 +428,16 @@ def _make_handler(state: AppState, html_template: str):
                             with state.lock:
                                 state.jobs[job_id]["state"] = "error"
                                 state.jobs[job_id]["error"] = str(exc)
+                        finally:
+                            state.release_session(sess)
 
                     threading.Thread(target=_worker, daemon=True).start()
                     self._send_json({"job_id": job_id})
                     return
 
-                if path == "/api/legacy/preview":
-                    raw_text = body.get("content")
-                    filename = (body.get("filename") or "聊天记录.md").strip()
-                    file_path = (body.get("file_path") or "").strip()
-                    if raw_text is None and file_path:
-                        if not os.path.isfile(file_path):
-                            self._send_json({"error": f"文件不存在：{file_path}"}, status=404)
-                            return
-                        with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
-                            raw_text = f.read()
-                        filename = os.path.basename(file_path)
-                    if not raw_text:
-                        self._send_json({"error": "文件内容为空"}, status=400)
-                        return
-
-                    since_ts, until_ts, range_label = resolve_time_range(
-                        body.get("preset") or "all",
-                        (body.get("since") or "").strip() or None,
-                        (body.get("until") or "").strip() or None,
-                    )
-                    default_title = os.path.splitext(filename)[0] or "聊天记录"
-                    md_text, st = compress_legacy_markdown(
-                        raw_text,
-                        default_title=default_title,
-                        compression=body.get("compression") or "compact",
-                        merge_minutes=int(body.get("merge_minutes") or 5),
-                        since_ts=since_ts,
-                        until_ts=until_ts,
-                    )
-                    preview_lines = md_text.splitlines()
-                    truncated = len(preview_lines) > 400
-                    preview_md = "\n".join(preview_lines[:400]) + ("\n\n> …（预览仅显示前 400 行，保存/下载将输出完整内容）\n" if truncated else "")
-                    self._send_json({
-                        "filename": filename,
-                        "range_label": range_label,
-                        "truncated": truncated,
-                        "preview_markdown": preview_md,
-                        "full_markdown": md_text if body.get("include_full") else None,
-                        "stats": st,
-                    })
-                    return
-
-                if path == "/api/legacy/compress":
-                    since_ts, until_ts, range_label = resolve_time_range(
-                        body.get("preset") or "all",
-                        (body.get("since") or "").strip() or None,
-                        (body.get("until") or "").strip() or None,
-                    )
-                    compression = body.get("compression") or "compact"
-                    merge_minutes = int(body.get("merge_minutes") or 5)
-                    out_dir = (body.get("out_dir") or "").strip()
-                    suffix = (body.get("suffix") or "_压缩").strip() or "_压缩"
-                    files_payload = body.get("files") or []
-                    if not files_payload:
-                        self._send_json({"error": "请先选择或拖入至少一个旧版 .md 文件"}, status=400)
-                        return
-
-                    results = []
-                    for item in files_payload:
-                        fpath = (item.get("file_path") or "").strip()
-                        fname = (item.get("filename") or (os.path.basename(fpath) if fpath else "聊天记录.md")).strip()
-                        content = item.get("content")
-                        if content is None and fpath:
-                            with open(fpath, "r", encoding="utf-8-sig", errors="replace") as f:
-                                content = f.read()
-                        if not content:
-                            results.append({"filename": fname, "ok": False, "error": "文件内容为空"})
-                            continue
-                        try:
-                            stem = os.path.splitext(fname)[0]
-                            md_text, st = compress_legacy_markdown(
-                                content,
-                                default_title=stem,
-                                compression=compression,
-                                merge_minutes=merge_minutes,
-                                since_ts=since_ts,
-                                until_ts=until_ts,
-                            )
-                            target_dir = out_dir or (os.path.dirname(fpath) if fpath else state.default_out_dir)
-                            os.makedirs(target_dir, exist_ok=True)
-                            out_path = os.path.join(target_dir, f"{stem}{suffix}.md")
-                            with open(out_path, "w", encoding="utf-8", newline="\n") as f:
-                                f.write(md_text)
-                            results.append({
-                                "filename": fname,
-                                "ok": True,
-                                "out_path": out_path,
-                                "stats": st,
-                            })
-                        except Exception as exc:
-                            results.append({"filename": fname, "ok": False, "error": str(exc)})
-                    self._send_json({"range_label": range_label, "results": results})
-                    return
-
                 if path == "/api/dialog/folder":
                     chosen = _pick_folder_dialog((body.get("initial_dir") or "").strip())
                     self._send_json({"path": chosen})
-                    return
-
-                if path == "/api/dialog/files":
-                    files = _pick_files_dialog((body.get("initial_dir") or "").strip())
-                    items = []
-                    for p in files:
-                        try:
-                            sz = os.path.getsize(p)
-                        except OSError:
-                            sz = 0
-                        items.append({"file_path": p, "filename": os.path.basename(p), "size": sz})
-                    self._send_json({"files": items})
                     return
 
                 if path == "/api/open-path":
@@ -539,7 +482,7 @@ def start_web_server(
         html_template = f.read()
 
     state = AppState(initial_db_dir=db_dir, default_out_dir=out_dir)
-    atexit.register(state.close)
+    atexit.register(lambda: state.close(force=True))
 
     handler_cls = _make_handler(state, html_template)
     server = ThreadingHTTPServer((host, port), handler_cls)
@@ -564,7 +507,6 @@ def start_web_server(
     except ValueError:
         pass
 
-    # Windows 关闭控制台窗口（CTRL_CLOSE_EVENT）时同步清理临时解密文件
     _win_handler_ref = None
     if sys.platform == "win32":
         try:
@@ -573,7 +515,7 @@ def start_web_server(
 
             def _on_console_ctrl(ctrl_type: int) -> bool:
                 if ctrl_type in (0, 2, 5, 6):  # CTRL_C, CTRL_CLOSE, LOGOFF, SHUTDOWN
-                    state.close()
+                    state.close(force=True)
                 return False
 
             _win_handler_ref = _CTRL_HANDLER(_on_console_ctrl)
@@ -585,5 +527,5 @@ def start_web_server(
         server.serve_forever()
     finally:
         server.server_close()
-        state.close()
+        state.close(force=True)
         print("已清理全部临时解密文件并安全退出。")

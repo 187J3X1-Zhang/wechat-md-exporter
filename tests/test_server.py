@@ -1,4 +1,4 @@
-"""本地 Web UI HTTP API 与安全令牌校验单元测试。"""
+"""本地 Web UI HTTP API、安全令牌校验与会话并发引用计数单元测试。"""
 
 import json
 import os
@@ -9,11 +9,12 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 
+from wechat_md_exporter import __version__
 from wechat_md_exporter.server import AppState, _locate_web_index, _make_handler
 
 
-def test_cli_help_under_cp1252():
-    """确保在英文 Windows 默认 cp1252 管道编码下输出中文帮助不报错。"""
+def test_cli_help_and_version_under_cp1252():
+    """确保在英文 Windows 默认 cp1252 管道编码下输出中文帮助不报错，且 CLI 参数符合 v2.0.0。"""
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "cp1252"
     r = subprocess.run(
@@ -23,7 +24,29 @@ def test_cli_help_under_cp1252():
         timeout=15,
     )
     assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
-    assert "WeChatMDExporter" in r.stdout.decode("utf-8", "replace")
+    out = r.stdout.decode("utf-8", "replace")
+    assert "WeChatMDExporter" in out
+    assert "compress" not in out
+
+    r_exp = subprocess.run(
+        [sys.executable, "-m", "wechat_md_exporter", "export", "--help"],
+        env=env,
+        capture_output=True,
+        timeout=15,
+    )
+    assert r_exp.returncode == 0
+    exp_out = r_exp.stdout.decode("utf-8", "replace")
+    assert "--export-voice" in exp_out
+    assert "--voice-format" in exp_out
+
+    r_ver = subprocess.run(
+        [sys.executable, "-m", "wechat_md_exporter", "--version"],
+        env=env,
+        capture_output=True,
+        timeout=15,
+    )
+    assert r_ver.returncode == 0
+    assert __version__ in r_ver.stdout.decode("utf-8", "replace")
 
 
 def _req(url, method="GET", token=None, body=None):
@@ -38,7 +61,7 @@ def _req(url, method="GET", token=None, body=None):
         return resp.status, resp.read().decode("utf-8")
 
 
-def test_server_auth_html_and_legacy_endpoints(tmp_path):
+def test_server_auth_html_and_status(tmp_path):
     with open(_locate_web_index(), "r", encoding="utf-8") as f:
         tpl = f.read()
     state = AppState(default_out_dir=str(tmp_path))
@@ -49,11 +72,14 @@ def test_server_auth_html_and_legacy_endpoints(tmp_path):
     t.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        # 1. 首页可加载且注入随机 Token
+        # 1. 首页可加载且注入随机 Token 与版本号，不含已移除的旧版压缩标签
         code, html = _req(base + "/")
         assert code == 200
         assert state.token in html
+        assert __version__ in html
         assert "WeChat MD Exporter" in html
+        assert "旧版 Markdown 压缩" not in html
+        assert "导出语音音频" in html
 
         # 2. 无 Token 请求 API 被 403 拒绝（防跨站请求）
         try:
@@ -62,40 +88,46 @@ def test_server_auth_html_and_legacy_endpoints(tmp_path):
         except urllib.error.HTTPError as e:
             assert e.code == 403
 
-        # 3. 携带正确 Token 请求状态正常
+        # 3. 携带正确 Token 请求状态正常且含多模态语音能力字段
         code, raw = _req(base + "/api/status", token=state.token)
         assert code == 200
         info = json.loads(raw)
         assert info["app_name"] == "WeChat MD Exporter"
+        assert info["version"] == __version__
+        assert "silk_decoder_available" in info
+        assert "ffmpeg_available" in info
+        assert "voice_db_ready" in info
 
-        # 4. 旧版 MD 预览与批量压缩 API
-        sample_md = "## 2026-05-01\n\n**她** · 10:00:01\n你好\n\n**她** · 10:01:05\n在吗\n"
-        code, raw = _req(
-            base + "/api/legacy/preview",
-            method="POST",
-            token=state.token,
-            body={"filename": "sample.md", "content": sample_md, "compression": "compact"},
-        )
-        assert code == 200
-        pv = json.loads(raw)
-        assert pv["stats"]["raw_messages"] == 2
-        assert pv["stats"]["blocks"] == 1
-
-        code, raw = _req(
-            base + "/api/legacy/compress",
-            method="POST",
-            token=state.token,
-            body={
-                "files": [{"filename": "sample.md", "content": sample_md}],
-                "out_dir": str(tmp_path),
-                "compression": "compact",
-            },
-        )
-        assert code == 200
-        res = json.loads(raw)
-        assert res["results"][0]["ok"] is True
-        assert (tmp_path / "sample_压缩.md").is_file()
+        # 4. 已移除的旧版接口返回 404
+        try:
+            _req(base + "/api/legacy/preview", method="POST", token=state.token, body={})
+            assert False, "Expected 404 for removed legacy endpoint"
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
     finally:
         srv.shutdown()
         srv.server_close()
-        state.close()
+        state.close(force=True)
+
+
+def test_appstate_session_refcount_prevents_premature_close():
+    class _DummySession:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    state = AppState()
+    s1 = _DummySession()
+    state.session = s1
+
+    # 后台导出持有 s1 引用期间，非强制关闭/替换不会立刻关闭 s1
+    acquired = state.acquire_session()
+    assert acquired is s1
+    state.close(force=False)
+    assert not s1.closed
+
+    # 引用释放后自动立即清理 s1
+    state.release_session(acquired)
+    assert s1.closed

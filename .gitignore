@@ -23,14 +23,21 @@ output/
 out/
 私聊/
 群聊/
+voice/
+image/
+video/
+file/
 INDEX.md
 微信聊天记录合并_*.md
 *.db
 *.db-wal
 *.db-shm
+*.wav
+*.mp3
+*.silk
+*.pcm
 *keys*.json
 *passphrase*.json
-*_压缩.md
 *.log
 
 # OS / IDE

@@ -1,8 +1,8 @@
-"""微信 4.x 消息内容解码与结构化 XML 解析器。
+"""微信 4.x 消息内容解码、Protobuf 轻量解析与结构化 XML 解析器。
 
-支持 zstd 解压以及微信 4.x 全部常见消息类型（文本、引用回复、图片、语音、视频、
-动画表情、文件、链接卡片、合并转发、笔记、转账、红包、拍一拍、接龙、位置、
-音视频通话、小程序、视频号、视频号直播、音乐、名片、系统与撤回提示等），
+支持 zstd 解压以及微信 4.x 全部常见消息类型（文本、引用回复、图片、语音及内置转文字、
+视频、动画表情、文件、链接卡片、合并转发、笔记、转账、红包、拍一拍、接龙、群公告、
+位置、音视频通话、小程序、视频号、视频号直播、音乐、名片、系统与撤回提示等），
 确保导出的 Markdown 无原始 XML / 内联标签残留。
 """
 
@@ -11,7 +11,7 @@ from __future__ import annotations
 import html
 import re
 import xml.etree.ElementTree as ET
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterator, Optional, Tuple
 
 try:
     import zstandard
@@ -32,6 +32,86 @@ PAY_SUBTYPES = {
     "8": "待收款",
     "9": "已退还",
 }
+
+
+def iter_protobuf_fields(data: bytes) -> Iterator[Tuple[int, int, object]]:
+    """零依赖、边界安全的 Protobuf wire-format 字段迭代器。
+
+    产出 (field_number, wire_type, value)：
+      - wire_type == 0: varint (int)
+      - wire_type == 2: length-delimited (bytes)
+      - wire_type == 1: 64-bit (bytes)
+      - wire_type == 5: 32-bit (bytes)
+    遇到截断或非法 wire_type 时安全终止。
+    """
+    pos = 0
+    n = len(data)
+    while pos < n:
+        # Read tag varint
+        tag = 0
+        shift = 0
+        while pos < n:
+            b = data[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+            if shift > 63:
+                return
+        else:
+            return
+
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num <= 0:
+            return
+
+        if wire_type == 0:
+            val = 0
+            shift = 0
+            while pos < n:
+                b = data[pos]
+                pos += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return
+            else:
+                return
+            yield field_num, 0, val
+        elif wire_type == 2:
+            length = 0
+            shift = 0
+            while pos < n:
+                b = data[pos]
+                pos += 1
+                length |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return
+            else:
+                return
+            if length < 0 or pos + length > n:
+                return
+            yield field_num, 2, data[pos : pos + length]
+            pos += length
+        elif wire_type == 5:
+            if pos + 4 > n:
+                return
+            yield field_num, 5, data[pos : pos + 4]
+            pos += 4
+        elif wire_type == 1:
+            if pos + 8 > n:
+                return
+            yield field_num, 1, data[pos : pos + 8]
+            pos += 8
+        else:
+            return
 
 
 def decode_blob(raw) -> str:
@@ -117,6 +197,63 @@ def _resolve_pat_template(tpl: str, name_map: Dict[str, str], self_wxid: str) ->
     return one_line(strip_inline_tags(out))
 
 
+def extract_voice_transcript(
+    packed_info: Optional[bytes], xml_root: Optional[ET.Element] = None, xml_text: str = ""
+) -> str:
+    """提取微信本地已缓存的语音转文字内容（优先 packed_info_data，其次 XML transtext）。"""
+    # 1. WeChat 4.x 原生转文字：packed_info_data Protobuf field 5 -> field 2
+    if packed_info:
+        raw = bytes(packed_info) if not isinstance(packed_info, bytes) else packed_info
+        for fnum, wtype, val in iter_protobuf_fields(raw):
+            if fnum == 5 and wtype == 2 and isinstance(val, bytes):
+                for sfnum, swtype, sval in iter_protobuf_fields(val):
+                    if sfnum == 2 and swtype == 2 and isinstance(sval, bytes) and sval:
+                        try:
+                            cand = sval.decode("utf-8")
+                        except UnicodeDecodeError:
+                            continue
+                        cleaned = one_line(_CTRL_XML_RE.sub("", cand))
+                        if cleaned:
+                            return cleaned
+
+    # 2. 兼容历史/迁移语音消息的 XML transtext 属性
+    if xml_root is not None:
+        vm = xml_root.find(".//voicemsg")
+        if vm is not None:
+            tt = (vm.attrib.get("transtext") or "").strip()
+            if tt:
+                return one_line(html.unescape(_CTRL_XML_RE.sub("", tt)))
+    elif xml_text:
+        m = re.search(r'transtext="([^"]+)"', xml_text)
+        if m:
+            cleaned = one_line(html.unescape(_CTRL_XML_RE.sub("", m.group(1))))
+            if cleaned:
+                return cleaned
+
+    return ""
+
+
+def _should_strip_group_prefix(
+    prefix: str,
+    rest: str,
+    known_sender_wxid: str,
+    self_wxid: str,
+    name_map: Dict[str, str],
+) -> bool:
+    """判断群聊消息开头的 `id:\\n` 是否为微信发送者前缀，避免误切用户正文。"""
+    if known_sender_wxid:
+        if prefix == known_sender_wxid:
+            return True
+        if self_wxid and known_sender_wxid == self_wxid:
+            # 自己发出的群消息不会带发送者前缀（除非恰好与自身 wxid 相同）
+            return False
+    if prefix in name_map or prefix.startswith("wxid_") or "@" in prefix:
+        return True
+    if rest.lstrip().startswith("<"):
+        return True
+    return False
+
+
 def _summarize_refer_content(
     ref_type: str, ref_content: str, name_map: Dict[str, str], self_wxid: str
 ) -> str:
@@ -139,7 +276,7 @@ def _summarize_refer_content(
         if root is not None:
             title = (root.findtext(".//appmsg/title") or "").strip()
             atype = (root.findtext(".//appmsg/type") or "").strip()
-            if atype == "6" and title:
+            if atype in ("6", "74") and title:
                 return f"[文件: {one_line(title, 40)}]"
             if atype == "19" and title:
                 return f"[合并转发: {one_line(title, 40)}]"
@@ -161,13 +298,17 @@ def parse_message_content(
     is_group: bool,
     name_map: Dict[str, str],
     self_wxid: str,
+    *,
+    known_sender_wxid: str = "",
+    packed_info: Optional[bytes] = None,
+    voice_link: Optional[str] = None,
 ) -> Tuple[str, str, Optional[str]]:
     """解析单条微信消息，返回 (规范化文本, 分类标签, 群聊前缀 sender_wxid 或 None)。
 
     分类标签：
-      - "text"   普通文本 / 引用回复 / 接龙 / 文本卡片
-      - "media"  纯占位媒体（图片/表情/语音/视频），同块连发时可折叠为 ×N
-      - "card"   结构化卡片（文件/链接/合并转发/转账/红包/位置/通话/小程序/视频号/名片/笔记）
+      - "text"   普通文本 / 引用回复 / 接龙 / 群公告 / 带转文字语音 / 文本卡片
+      - "media"  纯占位媒体（图片/表情/无链接纯语音/视频），同块连发时可折叠为 ×N
+      - "card"   结构化卡片或带外部文件链接的媒体（含已导出音频链接的语音）
       - "system" 系统提示 / 撤回 / 拍一拍
     """
     text = decode_blob(raw_content)
@@ -178,8 +319,13 @@ def parse_message_content(
     if is_group and text:
         m = _GROUP_PREFIX_RE.match(text)
         if m:
-            prefix_sender = m.group(1)
-            text = text[m.end():]
+            cand_prefix = m.group(1)
+            rest = text[m.end() :]
+            if _should_strip_group_prefix(
+                cand_prefix, rest, known_sender_wxid, self_wxid, name_map
+            ):
+                prefix_sender = cand_prefix
+                text = rest
 
     low = local_type & 0xFFFFFFFF
     high = local_type >> 32
@@ -203,8 +349,17 @@ def parse_message_content(
                     ms = 0
         if ms > 0:
             sec = max(1, round(ms / 1000))
-            return f'[语音 {sec}"]', "media", prefix_sender
-        return "[语音]", "media", prefix_sender
+            label = f'语音 {sec}"'
+        else:
+            label = "语音"
+
+        transcript = extract_voice_transcript(packed_info, root, text)
+        base = f"[{label}]({voice_link})" if voice_link else f"[{label}]"
+        if transcript:
+            return f"{base} {transcript}", "text", prefix_sender
+        if voice_link:
+            return base, "card", prefix_sender
+        return base, "media", prefix_sender
 
     if low in (42, 66):
         root = _parse_xml(text)
@@ -326,7 +481,7 @@ def parse_message_content(
                 quote = "「引用消息」"
             return (f"{quote} {reply}" if reply else quote), "text", prefix_sender
 
-        if atype == "6" or high == 6:
+        if atype in ("6", "74") or high in (6, 74):
             totallen = 0
             if root is not None:
                 tl = (root.findtext(".//appmsg/appattach/totallen") or "").strip()
@@ -335,6 +490,21 @@ def parse_message_content(
             sz_str = _human_size(totallen)
             fname = one_line(title, 80) or "未命名文件"
             return (f"[文件: {fname} ({sz_str})]" if sz_str else f"[文件: {fname}]"), "card", prefix_sender
+
+        if atype == "87" or high == 87:
+            notice = ""
+            if root is not None:
+                notice = (root.findtext(".//appmsg/textannouncement") or "").strip()
+                if not notice:
+                    raw_ann = (root.findtext(".//appmsg/announcement") or "").strip()
+                    if raw_ann:
+                        notice = strip_inline_tags(raw_ann).strip()
+            else:
+                notice = _re_tag(text, "textannouncement")
+            notice = _CTRL_XML_RE.sub("", notice).strip()
+            if notice:
+                return (f"[群公告]\n{notice}" if "\n" in notice else f"[群公告] {notice}"), "text", prefix_sender
+            return "[群公告]", "card", prefix_sender
 
         if atype == "19" or high == 19:
             t_str = one_line(title, 60) or "聊天记录"
