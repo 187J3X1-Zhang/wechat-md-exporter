@@ -1,25 +1,31 @@
-"""高层导出、日期范围计算、实时预览、多模态语音导出与 INDEX.md 索引生成服务。"""
+"""高层导出、日期范围计算、实时预览、全模态附件导出与 INDEX.md 索引生成服务。"""
 
 from __future__ import annotations
 
 import datetime
+import hashlib
 import os
 import re
 import time
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .compressor import render_chat_markdown, sanitize_filename
 from .media import (
+    MODALITY_LABELS_ZH,
     MODALITY_SUBDIRS,
+    SUPPORTED_MODALITIES,
     MediaExportOptions,
-    build_voice_stem,
+    build_media_stem,
+    export_attachment_file,
+    export_image_candidates,
+    export_video_file,
     export_voice_blob,
     is_ffmpeg_available,
     is_silk_decoder_available,
 )
-from .parser import parse_message_content
+from .parser import extract_media_xml_meta, parse_message_content
 from .wechat4 import ChatSummary, RawMessage, WeChatDataSession
 
 
@@ -89,6 +95,20 @@ def resolve_time_range(
     return since_ts, until_ts, label
 
 
+def _detect_msg_modality(local_type: int) -> Optional[str]:
+    low = local_type & 0xFFFFFFFF
+    high = local_type >> 32
+    if low == 34:
+        return "voice"
+    if low == 3:
+        return "image"
+    if low == 43:
+        return "video"
+    if low == 49 and high in (6, 74):
+        return "file"
+    return None
+
+
 def _resolve_sender(
     session: WeChatDataSession,
     chat_username: str,
@@ -108,7 +128,6 @@ def _resolve_sender(
 def _normalize_raw_message(row) -> RawMessage:
     if isinstance(row, RawMessage):
         return row
-    # 兼容轻量测试 mock 的元组形式
     if len(row) >= 8:
         return RawMessage(
             local_id=int(row[0] or 0),
@@ -137,8 +156,8 @@ def _build_parsed_messages(
     username: str,
     since_ts: Optional[int],
     until_ts: Optional[int],
-    voice_link_resolver: Optional[Callable[[RawMessage], Optional[str]]] = None,
-) -> Tuple[List[dict], bool, str, dict, int]:
+    media_handler: Optional[Callable[[RawMessage, str], Optional[Tuple[str, bool]]]] = None,
+) -> Tuple[List[dict], bool, str, dict, Dict[str, int]]:
     is_group = username.endswith("@chatroom")
     cinfo = session.contacts.get(
         username, {"remark": "", "nick_name": "", "alias": "", "local_type": 0}
@@ -147,15 +166,19 @@ def _build_parsed_messages(
     raw_rows = session.fetch_raw_messages(username, since_ts=since_ts, until_ts=until_ts)
 
     parsed: List[dict] = []
-    voice_msg_total = 0
+    modality_totals: Dict[str, int] = {m: 0 for m in SUPPORTED_MODALITIES}
+
     for row in raw_rows:
         msg = _normalize_raw_message(row)
-        low = msg.local_type & 0xFFFFFFFF
-        voice_link: Optional[str] = None
-        if low == 34:
-            voice_msg_total += 1
-            if voice_link_resolver is not None:
-                voice_link = voice_link_resolver(msg)
+        modality = _detect_msg_modality(msg.local_type)
+        media_link: Optional[str] = None
+        media_is_thumb = False
+        if modality is not None:
+            modality_totals[modality] += 1
+            if media_handler is not None:
+                res = media_handler(msg, modality)
+                if res is not None:
+                    media_link, media_is_thumb = res
 
         txt, kind, prefix_sender = parse_message_content(
             msg.local_type,
@@ -166,7 +189,8 @@ def _build_parsed_messages(
             session.self_wxid,
             known_sender_wxid=msg.sender_wxid,
             packed_info=msg.packed_info_data,
-            voice_link=voice_link,
+            media_link=media_link,
+            media_is_thumb=media_is_thumb,
         )
         sender_wxid = msg.sender_wxid or (prefix_sender or "")
         if kind == "system":
@@ -180,7 +204,16 @@ def _build_parsed_messages(
             "text": txt,
             "kind": kind,
         })
-    return parsed, is_group, display_title, cinfo, voice_msg_total
+    return parsed, is_group, display_title, cinfo, modality_totals
+
+
+def _fmt_modality_summary(counts: Dict[str, int]) -> str:
+    parts = [
+        f"{MODALITY_LABELS_ZH[m]} {counts[m]:,}"
+        for m in SUPPORTED_MODALITIES
+        if counts.get(m, 0) > 0
+    ]
+    return " / ".join(parts) if parts else "-"
 
 
 def preview_chat(
@@ -189,35 +222,80 @@ def preview_chat(
     options: ExportOptions,
     max_messages: int = 250,
 ) -> dict:
-    """按当前时间跨度、压缩与多模态设置生成单个会话的实时只读预览（不写音频文件）。"""
+    """按当前时间跨度、压缩与多模态设置生成单个会话的实时只读预览（不写附件文件）。"""
     since_ts, until_ts, range_label = resolve_time_range(
         options.preset, options.since, options.until
     )
+    chat_md5 = (
+        session.chats[username].md5
+        if username in session.chats
+        else hashlib.md5(username.encode("utf-8")).hexdigest()
+    )
 
-    exportable_voices = 0
-    preview_ext = (
+    exportable: Dict[str, int] = {m: 0 for m in SUPPORTED_MODALITIES}
+    preview_voice_ext = (
         "mp3"
         if (options.media.normalized_voice_format() == "mp3" and is_ffmpeg_available())
         else "wav"
     )
-    voice_subdir = MODALITY_SUBDIRS["voice"]
+    max_fbytes = options.media.max_file_bytes()
 
-    def _preview_voice_link(msg: RawMessage) -> Optional[str]:
-        nonlocal exportable_voices
-        has_blob = (
-            hasattr(session, "has_voice_blob")
-            and session.has_voice_blob(msg.server_id, username, msg.local_id)
-        )
-        if not has_blob:
+    def _preview_media(msg: RawMessage, modality: str) -> Optional[Tuple[str, bool]]:
+        stem = build_media_stem(msg.create_time, msg.server_id, msg.local_id)
+        if modality == "voice":
+            if hasattr(session, "has_voice_blob") and session.has_voice_blob(
+                msg.server_id, username, msg.local_id
+            ):
+                exportable["voice"] += 1
+                if options.media.voice:
+                    return f"{MODALITY_SUBDIRS['voice']}/{stem}.{preview_voice_ext}", False
             return None
-        exportable_voices += 1
-        if not options.media.voice:
-            return None
-        stem = build_voice_stem(msg.create_time, msg.server_id, msg.local_id)
-        return f"{voice_subdir}/{stem}.{preview_ext}"
 
-    parsed, is_group, display_title, cinfo, voice_total = _build_parsed_messages(
-        session, username, since_ts, until_ts, voice_link_resolver=_preview_voice_link
+        if modality == "image":
+            if hasattr(session, "resolve_image_candidates"):
+                meta = extract_media_xml_meta(msg.local_type, msg.message_content, msg.compress_content)
+                cands = session.resolve_image_candidates(
+                    chat_md5, msg, xml_md5=meta.get("md5", ""), prefer_hd=options.media.image_prefer_hd
+                )
+                if cands:
+                    exportable["image"] += 1
+                    if options.media.image:
+                        return f"{MODALITY_SUBDIRS['image']}/{stem}.jpg", cands[0][1]
+            return None
+
+        if modality == "video":
+            if hasattr(session, "resolve_video_source"):
+                meta = extract_media_xml_meta(msg.local_type, msg.message_content, msg.compress_content)
+                src, is_thumb = session.resolve_video_source(
+                    msg, xml_md5=meta.get("md5", ""), raw_md5=meta.get("raw_md5", "")
+                )
+                if src:
+                    exportable["video"] += 1
+                    if options.media.video:
+                        ext = "jpg" if is_thumb else "mp4"
+                        suf = "_thumb" if is_thumb else ""
+                        return f"{MODALITY_SUBDIRS['video']}/{stem}{suf}.{ext}", is_thumb
+            return None
+
+        if modality == "file":
+            if hasattr(session, "resolve_file_source"):
+                meta = extract_media_xml_meta(msg.local_type, msg.message_content, msg.compress_content)
+                src = session.resolve_file_source(
+                    msg, xml_md5=meta.get("md5", ""), xml_title=meta.get("title", "")
+                )
+                if src and os.path.isfile(src):
+                    if max_fbytes == 0 or os.path.getsize(src) <= max_fbytes:
+                        exportable["file"] += 1
+                        if options.media.file:
+                            fname = sanitize_filename(
+                                os.path.splitext(meta.get("title") or os.path.basename(src))[0], "file"
+                            ) + os.path.splitext(src)[1]
+                            return f"{MODALITY_SUBDIRS['file']}/{urllib.parse.quote(fname)}", False
+            return None
+        return None
+
+    parsed, is_group, display_title, cinfo, totals = _build_parsed_messages(
+        session, username, since_ts, until_ts, media_handler=_preview_media
     )
     if not parsed:
         return {
@@ -236,14 +314,19 @@ def preview_chat(
                 "estimated_kb": 0.0,
                 "voice_messages": 0,
                 "exportable_voices": 0,
+                "media_messages": totals,
+                "exportable_media": exportable,
             },
         }
 
     extra_meta: List[str] = []
-    if options.media.voice and exportable_voices > 0:
-        extra_meta.append(
-            f"语音附件：预计导出 {exportable_voices} 条音频至 `{voice_subdir}/`（格式：{preview_ext.upper()}）"
-        )
+    enabled_parts = [
+        f"{MODALITY_LABELS_ZH[m]} {exportable[m]} 项 (`{MODALITY_SUBDIRS[m]}/`)"
+        for m in options.media.enabled_modalities
+        if exportable[m] > 0
+    ]
+    if enabled_parts:
+        extra_meta.append(f"多模态附件预计导出：{'，'.join(enabled_parts)}")
 
     full_md, full_st = render_chat_markdown(
         chat_title=display_title,
@@ -297,8 +380,10 @@ def preview_chat(
             "username_reduction_pct": round((1 - full_st["blocks"] / raw_n) * 100, 1) if raw_n else 0.0,
             "timestamp_reduction_pct": round((1 - full_st["timestamps_emitted"] / raw_n) * 100, 1) if raw_n else 0.0,
             "estimated_kb": round(full_st["bytes"] / 1024.0, 1),
-            "voice_messages": voice_total,
-            "exportable_voices": exportable_voices,
+            "voice_messages": totals["voice"],
+            "exportable_voices": exportable["voice"],
+            "media_messages": totals,
+            "exportable_media": exportable,
         },
     }
 
@@ -348,6 +433,8 @@ def _cleanup_created_files(paths: Sequence[str], dirs_to_prune: Sequence[str]) -
         except OSError:
             pass
     for d in dirs_to_prune:
+        if not d:
+            continue
         try:
             if os.path.isdir(d) and not os.listdir(d):
                 os.rmdir(d)
@@ -361,17 +448,17 @@ def export_chats(
     options: ExportOptions,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> dict:
-    """导出指定会话列表到 Markdown（及可选多模态目录），返回详细导出统计。
+    """导出指定会话列表到 Markdown（及可选语音/图片/视频/文件多模态目录），返回详细统计。
 
     目录布局规范：
-      - 纯文本模式（未开启任何媒体开关）：
+      - 纯文本模式（未开启任何多模态开关）：
           <out_dir>/<私聊|群聊>/<会话名>.md
-      - 多模态导出模式（如开启 voice 导出）：
+      - 多模态目录包模式（开启任意开关）：
           <out_dir>/<私聊|群聊>/<会话名>/<会话名>.md
-          <out_dir>/<私聊|群聊>/<会话名>/voice/<YYYYMMDD_HHMMSS_svrid>.<wav|mp3>
+          <out_dir>/<私聊|群聊>/<会话名>/{voice,image,video,file}/...
       - 合并单文件模式（merge_single_file=True）：
           <out_dir>/微信聊天记录合并_<时间戳>.md
-          <out_dir>/voice/<会话名>_<YYYYMMDD_HHMMSS_svrid>.<wav|mp3>
+          <out_dir>/{voice,image,video,file}/...
     """
     t0 = time.time()
     since_ts, until_ts, range_label = resolve_time_range(
@@ -380,15 +467,16 @@ def export_chats(
     out_root = os.path.abspath(options.out_dir)
     os.makedirs(out_root, exist_ok=True)
 
-    voice_enabled = bool(options.media.voice)
-    if voice_enabled and not is_silk_decoder_available():
+    media_opts = options.media
+    if media_opts.voice and not is_silk_decoder_available():
         raise RuntimeError("已开启语音导出，但当前环境缺少 SILK 解码库 pysilk-mod。")
-    preferred_voice_fmt = options.media.normalized_voice_format()
-    voice_subdir = MODALITY_SUBDIRS["voice"]
-    bundle_mode = bool(options.media.any_enabled)
+    preferred_voice_fmt = media_opts.normalized_voice_format()
+    max_file_bytes = media_opts.max_file_bytes()
+    bundle_mode = bool(media_opts.any_enabled)
 
-    used_filenames: Dict[str, set] = {"私聊": set(), "群聊": set()}
-    used_merge_prefixes: set = set()
+    used_filenames: Dict[str, Set[str]] = {"私聊": set(), "群聊": set()}
+    used_merge_prefixes: Set[str] = set()
+    merged_used_file_names: Set[str] = set()
     index_rows: List[dict] = []
     merged_parts: List[str] = []
 
@@ -400,14 +488,18 @@ def export_chats(
     total_ts_emitted = 0
     total_collapsed_media = 0
     total_md_bytes = 0
-    total_exported_voices = 0
-    total_voice_bytes = 0
-    total_voice_failed = 0
-    used_voice_exts: set = set()
+
+    tot_media_counts: Dict[str, int] = {m: 0 for m in SUPPORTED_MODALITIES}
+    tot_media_bytes: Dict[str, int] = {m: 0 for m in SUPPORTED_MODALITIES}
+    tot_media_failed: Dict[str, int] = {m: 0 for m in SUPPORTED_MODALITIES}
+    used_voice_exts: Set[str] = set()
+
+    img_aes_key = getattr(session, "image_aes_key", None)
+    img_xor_key = getattr(session, "image_xor_key", None)
 
     reader_cm = (
         session.open_voice_reader()
-        if (voice_enabled and hasattr(session, "open_voice_reader"))
+        if (media_opts.voice and hasattr(session, "open_voice_reader"))
         else None
     )
 
@@ -415,7 +507,6 @@ def export_chats(
         nonlocal skipped_empty, skipped_small
         nonlocal total_raw_msgs, total_blocks, total_ts_emitted
         nonlocal total_collapsed_media, total_md_bytes
-        nonlocal total_exported_voices, total_voice_bytes, total_voice_failed
 
         for idx, username in enumerate(usernames, 1):
             display_title = session.name_map.get(username, username) or username
@@ -424,86 +515,182 @@ def export_chats(
 
             is_group = username.endswith("@chatroom")
             subdir_name = "群聊" if is_group else "私聊"
-            md5 = session.chats[username].md5 if username in session.chats else username[:6]
+            chat_md5 = (
+                session.chats[username].md5
+                if username in session.chats
+                else hashlib.md5(username.encode("utf-8")).hexdigest()
+            )
 
             base_fname = sanitize_filename(display_title, username)
             if options.merge_single_file:
                 fname = base_fname
                 if fname.lower() in used_merge_prefixes:
-                    fname = f"{base_fname}_{md5[:6]}"
+                    fname = f"{base_fname}_{chat_md5[:6]}"
                 used_merge_prefixes.add(fname.lower())
                 chat_bundle_dir = out_root
-                voice_dir = os.path.join(out_root, voice_subdir)
-                voice_prefix = sanitize_filename(fname, md5[:8])[:24]
+                media_prefix = sanitize_filename(fname, chat_md5[:8])[:24]
+                chat_used_file_names = merged_used_file_names
             else:
                 fname = base_fname
                 if fname.lower() in used_filenames[subdir_name]:
-                    fname = f"{base_fname}_{md5[:6]}"
+                    fname = f"{base_fname}_{chat_md5[:6]}"
                 used_filenames[subdir_name].add(fname.lower())
                 subdir = os.path.join(out_root, subdir_name)
-                if bundle_mode:
-                    chat_bundle_dir = os.path.join(subdir, fname)
-                    voice_dir = os.path.join(chat_bundle_dir, voice_subdir)
-                else:
-                    chat_bundle_dir = subdir
-                    voice_dir = ""
-                voice_prefix = ""
+                chat_bundle_dir = os.path.join(subdir, fname) if bundle_mode else subdir
+                media_prefix = ""
+                chat_used_file_names = set()
 
-            chat_voices = 0
-            chat_voice_bytes = 0
-            chat_voice_failed = 0
-            chat_voice_exts: set = set()
-            created_voice_files: List[str] = []
-            used_stems: set = set()
+            modality_dirs = {
+                m: os.path.join(chat_bundle_dir, MODALITY_SUBDIRS[m])
+                for m in SUPPORTED_MODALITIES
+            }
 
-            def _export_one_voice(msg: RawMessage) -> Optional[str]:
-                nonlocal chat_voices, chat_voice_bytes, chat_voice_failed
-                if not voice_enabled or voice_reader is None:
-                    return None
-                blob = voice_reader.get_blob(msg.server_id, username, msg.local_id)
-                if not blob:
-                    return None
-                stem = build_voice_stem(
-                    msg.create_time, msg.server_id, msg.local_id, prefix=voice_prefix
+            chat_counts: Dict[str, int] = {m: 0 for m in SUPPORTED_MODALITIES}
+            chat_bytes: Dict[str, int] = {m: 0 for m in SUPPORTED_MODALITIES}
+            chat_failed: Dict[str, int] = {m: 0 for m in SUPPORTED_MODALITIES}
+            chat_voice_exts: Set[str] = set()
+            created_files: List[str] = []
+            used_stems: Dict[str, Set[str]] = {m: set() for m in SUPPORTED_MODALITIES}
+
+            def _unique_stem(modality: str, msg: RawMessage) -> str:
+                stem = build_media_stem(
+                    msg.create_time, msg.server_id, msg.local_id, prefix=media_prefix
                 )
-                if stem in used_stems:
-                    stem = f"{stem}_{len(used_stems) + 1}"
-                used_stems.add(stem)
-                try:
-                    v_fname, actual_ext, v_bytes = export_voice_blob(
-                        blob,
-                        voice_dir,
-                        stem,
-                        preferred_format=preferred_voice_fmt,
-                        sample_rate=options.media.voice_sample_rate,
-                    )
-                    created_voice_files.append(os.path.join(voice_dir, v_fname))
-                    chat_voices += 1
-                    chat_voice_bytes += v_bytes
-                    chat_voice_exts.add(actual_ext)
-                    return f"{voice_subdir}/{urllib.parse.quote(v_fname)}"
-                except Exception:
-                    chat_voice_failed += 1
-                    return None
+                pool = used_stems[modality]
+                if stem in pool:
+                    stem = f"{stem}_{len(pool) + 1}"
+                pool.add(stem)
+                return stem
 
-            parsed, is_group, display_title, cinfo, _voice_total = _build_parsed_messages(
+            def _export_one_media(msg: RawMessage, modality: str) -> Optional[Tuple[str, bool]]:
+                if not getattr(media_opts, modality, False):
+                    return None
+                mdir = modality_dirs[modality]
+                sub = MODALITY_SUBDIRS[modality]
+
+                if modality == "voice":
+                    if voice_reader is None:
+                        return None
+                    blob = voice_reader.get_blob(msg.server_id, username, msg.local_id)
+                    if not blob:
+                        return None
+                    stem = _unique_stem("voice", msg)
+                    try:
+                        v_fname, actual_ext, nbytes = export_voice_blob(
+                            blob, mdir, stem,
+                            preferred_format=preferred_voice_fmt,
+                            sample_rate=media_opts.voice_sample_rate,
+                        )
+                        created_files.append(os.path.join(mdir, v_fname))
+                        chat_counts["voice"] += 1
+                        chat_bytes["voice"] += nbytes
+                        chat_voice_exts.add(actual_ext)
+                        return f"{sub}/{urllib.parse.quote(v_fname)}", False
+                    except Exception:
+                        chat_failed["voice"] += 1
+                        return None
+
+                if modality == "image":
+                    if not hasattr(session, "resolve_image_candidates"):
+                        return None
+                    meta = extract_media_xml_meta(msg.local_type, msg.message_content, msg.compress_content)
+                    cands = session.resolve_image_candidates(
+                        chat_md5, msg, xml_md5=meta.get("md5", ""), prefer_hd=media_opts.image_prefer_hd
+                    )
+                    if not cands:
+                        return None
+                    stem = _unique_stem("image", msg)
+                    try:
+                        res = export_image_candidates(
+                            cands, mdir, stem, aes_key=img_aes_key, xor_key=img_xor_key
+                        )
+                        if res is None:
+                            chat_failed["image"] += 1
+                            return None
+                        i_fname, _ext, nbytes, is_thumb = res
+                        created_files.append(os.path.join(mdir, i_fname))
+                        chat_counts["image"] += 1
+                        chat_bytes["image"] += nbytes
+                        return f"{sub}/{urllib.parse.quote(i_fname)}", is_thumb
+                    except Exception:
+                        chat_failed["image"] += 1
+                        return None
+
+                if modality == "video":
+                    if not hasattr(session, "resolve_video_source"):
+                        return None
+                    meta = extract_media_xml_meta(msg.local_type, msg.message_content, msg.compress_content)
+                    src, is_thumb = session.resolve_video_source(
+                        msg, xml_md5=meta.get("md5", ""), raw_md5=meta.get("raw_md5", "")
+                    )
+                    if not src:
+                        return None
+                    stem = _unique_stem("video", msg)
+                    try:
+                        v_fname, _ext, nbytes = export_video_file(src, mdir, stem, is_thumb=is_thumb)
+                        created_files.append(os.path.join(mdir, v_fname))
+                        chat_counts["video"] += 1
+                        chat_bytes["video"] += nbytes
+                        return f"{sub}/{urllib.parse.quote(v_fname)}", is_thumb
+                    except Exception:
+                        chat_failed["video"] += 1
+                        return None
+
+                if modality == "file":
+                    if not hasattr(session, "resolve_file_source"):
+                        return None
+                    meta = extract_media_xml_meta(msg.local_type, msg.message_content, msg.compress_content)
+                    src = session.resolve_file_source(
+                        msg, xml_md5=meta.get("md5", ""), xml_title=meta.get("title", "")
+                    )
+                    if not src:
+                        return None
+                    pref_name = meta.get("title") or os.path.basename(src)
+                    if media_prefix:
+                        pref_name = f"{media_prefix}_{pref_name}"
+                    try:
+                        res = export_attachment_file(
+                            src, mdir, pref_name, chat_used_file_names, max_bytes=max_file_bytes
+                        )
+                        if res is None:
+                            return None
+                        f_fname, nbytes = res
+                        created_files.append(os.path.join(mdir, f_fname))
+                        chat_counts["file"] += 1
+                        chat_bytes["file"] += nbytes
+                        return f"{sub}/{urllib.parse.quote(f_fname)}", False
+                    except Exception:
+                        chat_failed["file"] += 1
+                        return None
+                return None
+
+            prune_dirs = list(modality_dirs.values()) + (
+                [chat_bundle_dir] if (bundle_mode and not options.merge_single_file) else []
+            )
+
+            parsed, is_group, display_title, cinfo, _totals = _build_parsed_messages(
                 session,
                 username,
                 since_ts,
                 until_ts,
-                voice_link_resolver=_export_one_voice if voice_enabled else None,
+                media_handler=_export_one_media if bundle_mode else None,
             )
             if not parsed:
-                _cleanup_created_files(created_voice_files, [voice_dir, chat_bundle_dir] if bundle_mode and not options.merge_single_file else [voice_dir])
+                _cleanup_created_files(created_files, prune_dirs)
                 skipped_empty += 1
                 continue
 
             extra_meta: List[str] = []
-            if chat_voices > 0:
-                exts_label = "/".join(sorted(e.upper() for e in chat_voice_exts))
-                extra_meta.append(
-                    f"语音附件：已导出 {chat_voices} 条音频至 `{voice_subdir}/`（{exts_label}，{chat_voice_bytes / 1024:.1f} KB）"
-                )
+            exported_parts = []
+            for m in SUPPORTED_MODALITIES:
+                if chat_counts[m] > 0:
+                    kb = chat_bytes[m] / 1024.0
+                    sz_s = f"{kb / 1024:.2f} MB" if kb >= 1024 else f"{kb:.1f} KB"
+                    exported_parts.append(
+                        f"{MODALITY_LABELS_ZH[m]} {chat_counts[m]} 项 (`{MODALITY_SUBDIRS[m]}/`，{sz_s})"
+                    )
+            if exported_parts:
+                extra_meta.append(f"多模态附件：{'，'.join(exported_parts)}")
 
             md_text, st = render_chat_markdown(
                 chat_title=display_title,
@@ -518,10 +705,7 @@ def export_chats(
             )
             md_bytes = md_text.encode("utf-8")
             if options.min_kb > 0 and len(md_bytes) < options.min_kb * 1024:
-                _cleanup_created_files(
-                    created_voice_files,
-                    [voice_dir, chat_bundle_dir] if bundle_mode and not options.merge_single_file else [voice_dir],
-                )
+                _cleanup_created_files(created_files, prune_dirs)
                 skipped_small += 1
                 continue
 
@@ -529,9 +713,10 @@ def export_chats(
             total_blocks += st["blocks"]
             total_ts_emitted += st["timestamps_emitted"]
             total_collapsed_media += st["collapsed_media"]
-            total_exported_voices += chat_voices
-            total_voice_bytes += chat_voice_bytes
-            total_voice_failed += chat_voice_failed
+            for m in SUPPORTED_MODALITIES:
+                tot_media_counts[m] += chat_counts[m]
+                tot_media_bytes[m] += chat_bytes[m]
+                tot_media_failed[m] += chat_failed[m]
             used_voice_exts.update(chat_voice_exts)
 
             if options.merge_single_file:
@@ -542,7 +727,7 @@ def export_chats(
                     "rel_link": "",
                     "raw_messages": st["raw_messages"],
                     "blocks": st["blocks"],
-                    "voices": chat_voices,
+                    "media_counts": dict(chat_counts),
                     "first_date": st["first_date"],
                     "last_date": st["last_date"],
                     "last_ts": st["last_ts"],
@@ -566,7 +751,7 @@ def export_chats(
                     "rel_link": rel_link,
                     "raw_messages": st["raw_messages"],
                     "blocks": st["blocks"],
-                    "voices": chat_voices,
+                    "media_counts": dict(chat_counts),
                     "first_date": st["first_date"],
                     "last_date": st["last_date"],
                     "last_ts": st["last_ts"],
@@ -584,19 +769,21 @@ def export_chats(
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     block_ratio = (1 - total_blocks / total_raw_msgs) * 100 if total_raw_msgs else 0.0
     ts_ratio = (1 - total_ts_emitted / total_raw_msgs) * 100 if total_raw_msgs else 0.0
+    total_media_files = sum(tot_media_counts.values())
+    total_media_bytes = sum(tot_media_bytes.values())
 
     if options.merge_single_file and merged_parts:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         merged_file_path = os.path.join(out_root, f"微信聊天记录合并_{stamp}.md")
-        voice_hdr = (
-            f" | 导出语音：**{total_exported_voices:,}** 条（`{voice_subdir}/`，{total_voice_bytes / 1024 / 1024:.2f} MB）"
-            if total_exported_voices > 0
+        media_hdr = (
+            f" | 多模态附件：{_fmt_modality_summary(tot_media_counts)}（{total_media_bytes / 1024 / 1024:.2f} MB）"
+            if total_media_files > 0
             else ""
         )
         header = (
             f"# 微信聊天记录合并导出\n\n"
             f"> 导出时间：{now_str} | 时间跨度：{range_label} | 压缩模式：`{options.compression}`\n"
-            f"> 共包含 **{len(merged_parts)}** 个会话、**{total_raw_msgs:,}** 条消息 → **{total_blocks:,}** 个发言块{voice_hdr}\n\n---\n\n"
+            f"> 共包含 **{len(merged_parts)}** 个会话、**{total_raw_msgs:,}** 条消息 → **{total_blocks:,}** 个发言块{media_hdr}\n\n---\n\n"
         )
         merged_bytes = (header + "\n---\n\n".join(merged_parts)).encode("utf-8")
         with open(merged_file_path, "wb") as f:
@@ -605,9 +792,9 @@ def export_chats(
     elif options.generate_index and index_rows:
         index_rows.sort(key=lambda x: (-x["raw_messages"], -x["last_ts"]))
         min_note = f" | 体积过滤：≥ {options.min_kb:g} KB" if options.min_kb > 0 else ""
-        voice_note = (
-            f" | 多模态导出：语音 **{total_exported_voices:,}** 条（{total_voice_bytes / 1024 / 1024:.2f} MB）"
-            if voice_enabled
+        media_note = (
+            f" | 多模态附件：{_fmt_modality_summary(tot_media_counts)}（{total_media_bytes / 1024 / 1024:.2f} MB）"
+            if bundle_mode
             else ""
         )
         idx_lines = [
@@ -615,17 +802,17 @@ def export_chats(
             "",
             f"- **导出时间**：{now_str}",
             f"- **账号**：{session.self_nick} (`{session.self_wxid}`)",
-            f"- **时间跨度**：{range_label} | **压缩模式**：`{options.compression}`（合并窗口 {options.merge_minutes} 分钟）{min_note}{voice_note}",
+            f"- **时间跨度**：{range_label} | **压缩模式**：`{options.compression}`（合并窗口 {options.merge_minutes} 分钟）{min_note}{media_note}",
             f"- **统计总览**：导出 **{len(index_rows)}** 个会话、**{total_raw_msgs:,}** 条原始消息 → "
             f"压缩为 **{total_blocks:,}** 个发言块（减少 **{block_ratio:.1f}%** 用户名重复），"
             f"保留 **{total_ts_emitted:,}** 个时间戳（减少 **{ts_ratio:.1f}%** 重复），"
             f"折叠连发媒体 **{total_collapsed_media:,}** 条，Markdown 大小 **{total_md_bytes / 1024 / 1024:.2f} MB**",
             "",
         ]
-        if voice_enabled:
+        if bundle_mode:
             idx_lines.extend([
-                "| # | 会话名称 | 类型 | 消息数 | 发言块 | 导出语音 | 时间跨度 | MD 大小 | 文件 |",
-                "|---:|---|---|---:|---:|---:|---|---:|---|",
+                "| # | 会话名称 | 类型 | 消息数 | 发言块 | 导出附件 | 时间跨度 | MD 大小 | 文件 |",
+                "|---:|---|---|---:|---:|---|---|---:|---|",
             ])
         else:
             idx_lines.extend([
@@ -635,10 +822,11 @@ def export_chats(
         for i, r in enumerate(index_rows, 1):
             esc_title = r["title"].replace("|", "\\|")
             url_link = urllib.parse.quote(r["rel_link"], safe="/")
-            if voice_enabled:
+            if bundle_mode:
+                att_str = _fmt_modality_summary(r["media_counts"])
                 idx_lines.append(
                     f"| {i} | {esc_title} | {r['kind']} | {r['raw_messages']:,} | {r['blocks']:,} | "
-                    f"{r['voices']:,} | {r['first_date']} ~ {r['last_date']} | {r['size_kb']:.1f} KB | [打开]({url_link}) |"
+                    f"{att_str} | {r['first_date']} ~ {r['last_date']} | {r['size_kb']:.1f} KB | [打开]({url_link}) |"
                 )
             else:
                 idx_lines.append(
@@ -649,7 +837,15 @@ def export_chats(
         with open(index_path, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(idx_lines) + "\n")
 
-    total_bytes_written = total_md_bytes + total_voice_bytes
+    total_bytes_written = total_md_bytes + total_media_bytes
+    media_stats = {
+        m: {
+            "count": tot_media_counts[m],
+            "bytes": tot_media_bytes[m],
+            "failed": tot_media_failed[m],
+        }
+        for m in SUPPORTED_MODALITIES
+    }
     return {
         "out_dir": out_root,
         "index_path": index_path,
@@ -665,10 +861,13 @@ def export_chats(
         "username_reduction_pct": round(block_ratio, 1),
         "timestamp_reduction_pct": round(ts_ratio, 1),
         "md_bytes": total_md_bytes,
-        "exported_voices": total_exported_voices,
-        "voice_bytes": total_voice_bytes,
-        "voice_failed": total_voice_failed,
+        "exported_voices": tot_media_counts["voice"],
+        "voice_bytes": tot_media_bytes["voice"],
+        "voice_failed": tot_media_failed["voice"],
         "voice_formats": sorted(used_voice_exts),
+        "media_stats": media_stats,
+        "total_media_files": total_media_files,
+        "total_media_bytes": total_media_bytes,
         "total_bytes": total_bytes_written,
         "elapsed_sec": round(time.time() - t0, 2),
     }

@@ -1,6 +1,7 @@
 """消息解码、Protobuf 解析与 XML 结构化解析单元测试。"""
 
 from wechat_md_exporter.parser import (
+    extract_protobuf_nested_str,
     extract_voice_transcript,
     parse_message_content,
     strip_inline_tags,
@@ -177,6 +178,28 @@ def test_chatroom_member_nicks_protobuf():
 def test_video_location_and_voip():
     vid_txt, vid_kind, _ = parse_message_content(43, '<msg><videomsg playlength="18"/></msg>', None, False, {}, "")
     assert (vid_txt, vid_kind) == ('[视频 18"]', "media")
+
+    # 多模态链接注入：图片 / 视频 / 视频封面 / 文件
+    img_txt, img_kind, _ = parse_message_content(3, "<msg><img/></msg>", None, False, {}, "", media_link="image/a.jpg")
+    assert (img_txt, img_kind) == ("![图片](image/a.jpg)", "card")
+
+    v_link, v_k, _ = parse_message_content(43, '<msg><videomsg playlength="18"/></msg>', None, False, {}, "", media_link="video/a.mp4")
+    assert (v_link, v_k) == ('[视频 18"](video/a.mp4)', "card")
+
+    vt_link, vt_k, _ = parse_message_content(43, '<msg><videomsg playlength="18"/></msg>', None, False, {}, "", media_link="video/a_thumb.jpg", media_is_thumb=True)
+    assert (vt_link, vt_k) == ('![视频 18" 封面](video/a_thumb.jpg)', "card")
+
+    f_xml = "<msg><appmsg><title>计划.pdf</title><type>6</type><appattach><totallen>1024</totallen></appattach></appmsg></msg>"
+    f_link, f_k, _ = parse_message_content((6 << 32) | 49, f_xml, None, False, {}, "", media_link="file/%E8%AE%A1%E5%88%92.pdf")
+    assert (f_link, f_k) == ("[文件: 计划.pdf (1.0KB)](file/%E8%AE%A1%E5%88%92.pdf)", "card")
+
+    # 通用 Protobuf 嵌套路径提取（图片 f3.f4 / 视频 f4.f8 / 文件 f7.f1.f2）
+    pb_img = _pb_bytes(3, _pb_bytes(4, b"0123456789abcdef0123456789abcdef"))
+    pb_vid = _pb_bytes(4, _pb_bytes(8, b"fedcba9876543210fedcba9876543210"))
+    pb_fil = _pb_bytes(7, _pb_bytes(1, _pb_int(1, 0) + _pb_bytes(2, "演示文稿.pptx".encode("utf-8"))))
+    assert extract_protobuf_nested_str(pb_img, (3, 4)) == "0123456789abcdef0123456789abcdef"
+    assert extract_protobuf_nested_str(pb_vid, (4, 8)) == "fedcba9876543210fedcba9876543210"
+    assert extract_protobuf_nested_str(pb_fil, (7, 1, 2)) == "演示文稿.pptx"
 
     loc_txt, loc_kind, _ = parse_message_content(
         48, '<msg><location poiname="图书馆" label="海淀区"/></msg>', None, False, {}, ""

@@ -1,8 +1,8 @@
 """本地离线 Web UI 服务（仅监听 127.0.0.1，带随机 Token 防跨站访问）。
 
 提供：
-- 微信 4.x 数据库自动探测、连接、刷新与会话列表查询（含语音库就绪状态）
-- 单会话按当前时间跨度、压缩配置与语音导出开关的实时 Markdown 预览
+- 微信 4.x 数据库自动探测、连接、刷新与会话/多模态就绪状态查询
+- 单会话按当前时间跨度、压缩配置与语音/图片/视频/文件开关的实时 Markdown 预览
 - 后台异步导出任务 + 进度轮询（通过会话引用计数防止刷新/退出与导出任务竞态）
 - Windows 原生文件夹选择对话框及一键打开输出目录
 """
@@ -21,7 +21,7 @@ import uuid
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from . import __app_name__, __version__
 from .exporter import ExportOptions, export_chats, preview_chat, resolve_time_range
@@ -78,6 +78,18 @@ def _pick_folder_dialog(initial_dir: str = "") -> str:
     return os.path.normpath(result[0]) if result[0] else ""
 
 
+def _parse_media_options(body: dict) -> MediaExportOptions:
+    return MediaExportOptions(
+        voice=bool(body.get("export_voice", False)),
+        voice_format=(body.get("voice_format") or "wav").strip().lower(),
+        image=bool(body.get("export_image", False)),
+        image_prefer_hd=bool(body.get("image_prefer_hd", True)),
+        video=bool(body.get("export_video", False)),
+        file=bool(body.get("export_file", False)),
+        max_file_mb=float(body.get("max_file_mb", 100.0)),
+    )
+
+
 class AppState:
     """服务端全局共享状态（线程安全，带会话引用计数防止并发清理竞态）。"""
 
@@ -90,7 +102,7 @@ class AppState:
         self._closing: bool = False
         self.initial_db_dir = initial_db_dir
         self.default_out_dir = os.path.abspath(default_out_dir or _default_output_dir())
-        self.load_status: str = "idle"  # idle | loading | ready | error
+        self.load_status: str = "idle"
         self.load_message: str = ""
         self.load_error: str = ""
         self.jobs: Dict[str, dict] = {}
@@ -147,7 +159,6 @@ class AppState:
                 self._retired_sessions.clear()
                 self._session_refs.clear()
             else:
-                # 清理引用计数已归零的退役会话
                 ready_sids = [
                     sid for sid in self._retired_sessions if self._session_refs.get(sid, 0) <= 0
                 ]
@@ -221,6 +232,10 @@ class AppState:
                     "counts": counts,
                     "voice_db_ready": bool(getattr(sess, "voice_db_ready", False)),
                     "voice_count": int(getattr(sess, "voice_count", 0)),
+                    "image_key_ready": bool(getattr(sess, "image_key_ready", False)),
+                    "indexed_image_count": int(getattr(sess, "indexed_image_count", 0)),
+                    "indexed_video_count": int(getattr(sess, "indexed_video_count", 0)),
+                    "indexed_file_count": int(getattr(sess, "indexed_file_count", 0)),
                     "missing_media_dbs": list(getattr(sess, "missing_media_dbs", [])),
                 })
                 return base
@@ -235,6 +250,10 @@ class AppState:
                 "counts": {"private": 0, "group": 0, "openim": 0, "system": 0},
                 "voice_db_ready": False,
                 "voice_count": 0,
+                "image_key_ready": False,
+                "indexed_image_count": 0,
+                "indexed_video_count": 0,
+                "indexed_file_count": 0,
                 "missing_media_dbs": [],
             })
             return base
@@ -355,10 +374,7 @@ def _make_handler(state: AppState, html_template: str):
                             preset=body.get("preset") or "all",
                             since=(body.get("since") or "").strip() or None,
                             until=(body.get("until") or "").strip() or None,
-                            media=MediaExportOptions(
-                                voice=bool(body.get("export_voice", False)),
-                                voice_format=(body.get("voice_format") or "wav").strip().lower(),
-                            ),
+                            media=_parse_media_options(body),
                         )
                         max_msgs = int(body.get("max_messages") or 250)
                         res = preview_chat(sess, username, opts, max_messages=max_msgs)
@@ -389,10 +405,7 @@ def _make_handler(state: AppState, html_template: str):
                             min_kb=float(body.get("min_kb") or 0.0),
                             generate_index=bool(body.get("generate_index", True)),
                             merge_single_file=bool(body.get("merge_single_file", False)),
-                            media=MediaExportOptions(
-                                voice=bool(body.get("export_voice", False)),
-                                voice_format=(body.get("voice_format") or "wav").strip().lower(),
-                            ),
+                            media=_parse_media_options(body),
                         )
                         resolve_time_range(opts.preset, opts.since, opts.until)
                     except Exception:
@@ -514,7 +527,7 @@ def start_web_server(
             _CTRL_HANDLER = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
 
             def _on_console_ctrl(ctrl_type: int) -> bool:
-                if ctrl_type in (0, 2, 5, 6):  # CTRL_C, CTRL_CLOSE, LOGOFF, SHUTDOWN
+                if ctrl_type in (0, 2, 5, 6):
                     state.close(force=True)
                 return False
 

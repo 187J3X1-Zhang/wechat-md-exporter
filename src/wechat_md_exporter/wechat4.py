@@ -1,4 +1,4 @@
-"""Windows 微信 4.x（Weixin.exe）本地数据库探测、密钥提取与会话/语音读取模块。
+"""Windows 微信 4.x（Weixin.exe）本地数据库探测、密钥提取与多模态资源索引模块。
 
 完全只读，不修改微信任何进程内存或原始数据库文件，不将明文密钥写入用户目录；
 解密后的临时 SQLite 数据库仅存放在系统临时目录，会话关闭时自动清理。
@@ -30,7 +30,8 @@ from .crypto import (
     verify_sqlcipher4_key,
     verify_sqlcipher4_page_hmac,
 )
-from .parser import iter_protobuf_fields
+from .media import DAT_V2_MAGIC, derive_v2_image_keys
+from .parser import extract_protobuf_nested_str, iter_protobuf_fields
 
 WAL_HEADER_SZ = 32
 WAL_FRAME_SZ = 4120
@@ -190,7 +191,7 @@ def find_weixin_pids() -> List[int]:
         capture_output=True, text=True, encoding="gbk", errors="replace",
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    entries: List[Tuple[int, int]] = []  # (mem_kb, pid)
+    entries: List[Tuple[int, int]] = []
     for line in (r.stdout or "").strip().splitlines():
         parts = line.strip('"').split('","')
         if len(parts) >= 2 and parts[1].isdigit():
@@ -273,7 +274,7 @@ def extract_db_keys(
     """从运行中的 Weixin.exe 进程只读扫描 WCDB Config.Cipher 对象获取各库独立密钥。
 
     rel_paths 中的必需库若未全部提取会抛出 RuntimeError；
-    optional_rel_paths（如 media_*.db）在同一次扫描中顺带提取，缺失不会阻断主流程。
+    optional_rel_paths（如 media_*.db、hardlink.db）在同一次扫描中顺带提取，缺失不会阻断主流程。
     """
     if sys.platform != "win32":
         raise RuntimeError("当前实时解密功能仅支持 Windows 平台微信 4.x（Weixin.exe）。")
@@ -470,7 +471,6 @@ def decrypt_db_with_wal(src: str, dst: str, key: bytes) -> int:
                             wsalt = whdr[16:24]
                             n = (os.path.getsize(wal) - WAL_HEADER_SZ) // WAL_FRAME_SZ
                             last_commit = -1
-                            # 按 SQLite WAL 规范，从第 0 帧连续扫描，遇到首个 salt 不匹配帧即止
                             for i in range(n):
                                 wf.seek(WAL_HEADER_SZ + i * WAL_FRAME_SZ)
                                 fh = wf.read(24)
@@ -591,8 +591,43 @@ class VoiceBlobReader:
         return None
 
 
+def _sample_v2_dats(attach_root: str, limit: int = 3) -> List[str]:
+    """在 msg/attach 目录快速抽样至多 3 个 V2 .dat 文件用于校验图片 AES 密钥。"""
+    if not os.path.isdir(attach_root):
+        return []
+    found: List[str] = []
+    scanned = 0
+    for dp, _, files in os.walk(attach_root):
+        for fn in files:
+            if not fn.endswith(".dat"):
+                continue
+            scanned += 1
+            fp = os.path.join(dp, fn)
+            try:
+                with open(fp, "rb") as f:
+                    hdr = f.read(6)
+                if hdr == DAT_V2_MAGIC:
+                    found.append(fp)
+                    if len(found) >= limit:
+                        return found
+            except OSError:
+                continue
+            if scanned >= 200:
+                return found
+    return found
+
+
+def _ts_to_ym(ts: int) -> str:
+    if not ts or ts <= 0:
+        return ""
+    try:
+        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
 class WeChatDataSession:
-    """管理一次解密后的微信 4.x 只读快照会话，退出时自动清除全部临时文件。"""
+    """管理一次解密后的微信 4.x 只读快照会话（文本 + 语音/图片/视频/文件索引），退出自动清理临时文件。"""
 
     def __init__(self, db_dir: Optional[str] = None) -> None:
         if db_dir:
@@ -600,24 +635,41 @@ class WeChatDataSession:
             self.account = os.path.basename(os.path.dirname(self.db_dir))
         else:
             self.db_dir, self.account = auto_detect_db_storage()
+        self.acct_dir = os.path.dirname(self.db_dir)
+        self.msg_media_dir = os.path.join(self.acct_dir, "msg")
         self.self_wxid = re.sub(r"_\w{4}$", "", self.account)
+
         self.tmp_dir: Optional[str] = None
         self.dec_paths: Dict[str, str] = {}
         self.media_dec_paths: Dict[str, str] = {}
+        self.hardlink_dec_path: Optional[str] = None
         self.msg_rels: List[str] = []
         self.media_rels: List[str] = []
         self.missing_media_dbs: List[str] = []
+
         self.contacts: Dict[str, dict] = {}
         self.name_map: Dict[str, str] = {}
         self.room_member_nicks: Dict[str, Dict[str, str]] = {}
         self.self_nick: str = "我"
         self.md5_to_user: Dict[str, str] = {}
-        self.buckets: Dict[str, List[Tuple[str, str]]] = {}  # username -> [(rel, table)]
+        self.buckets: Dict[str, List[Tuple[str, str]]] = {}
         self.chats: Dict[str, ChatSummary] = {}
+
+        # 多模态资源索引（轻量元信息，不加载大文件进内存）
         self.voice_db_by_svr: Dict[int, str] = {}
         self.voice_db_by_chat_local: Dict[Tuple[str, int], str] = {}
         self.voice_count: int = 0
         self.voice_db_ready: bool = False
+
+        self.image_aes_key: Optional[bytes] = None
+        self.image_xor_key: Optional[int] = None
+        self.image_key_ready: bool = False
+        self.image_hardlink_by_md5: Dict[str, List[str]] = {}
+        self.video_hardlink_by_md5: Dict[str, List[str]] = {}
+        self.file_hardlink_by_md5: Dict[str, str] = {}
+        self.indexed_image_count: int = 0
+        self.indexed_video_count: int = 0
+        self.indexed_file_count: int = 0
         self.loaded_at: float = 0.0
 
     def __enter__(self) -> "WeChatDataSession":
@@ -633,9 +685,10 @@ class WeChatDataSession:
         self.tmp_dir = None
         self.dec_paths.clear()
         self.media_dec_paths.clear()
+        self.hardlink_dec_path = None
 
     def load(self, progress_cb: Optional[Callable[[str], None]] = None) -> None:
-        """提取密钥、解密核心消息库与语音媒体库到临时目录并建立全部索引。"""
+        """提取密钥、解密核心库与可选媒体/硬链库至临时目录并建立全部索引。"""
         self.close()
         if progress_cb:
             progress_cb("正在扫描目标数据库文件...")
@@ -655,21 +708,26 @@ class WeChatDataSession:
             for fn in msg_files
             if re.fullmatch(r"media_\d+\.db", fn)
         ]
+        hardlink_rel = os.path.join("hardlink", "hardlink.db")
+        optional_rels = list(self.media_rels)
+        if os.path.isfile(os.path.join(self.db_dir, hardlink_rel)):
+            optional_rels.append(hardlink_rel)
+
         required_rels = [
             os.path.join("contact", "contact.db"),
             os.path.join("session", "session.db"),
             *self.msg_rels,
         ]
 
-        total_scan = len(required_rels) + len(self.media_rels)
+        total_scan = len(required_rels) + len(optional_rels)
         if progress_cb:
             progress_cb(f"正在从运行中的 Weixin.exe 提取 {total_scan} 个数据库密钥...")
         keys = extract_db_keys(
-            self.db_dir, required_rels, optional_rel_paths=self.media_rels
+            self.db_dir, required_rels, optional_rel_paths=optional_rels
         )
 
         self.missing_media_dbs = [r for r in self.media_rels if r not in keys]
-        decrypt_list = required_rels + [r for r in self.media_rels if r in keys]
+        decrypt_list = required_rels + [r for r in optional_rels if r in keys]
 
         self.tmp_dir = tempfile.mkdtemp(prefix="wxmd_session_")
         try:
@@ -681,16 +739,85 @@ class WeChatDataSession:
                 decrypt_db_with_wal(src, dst, keys[rel])
                 if rel in self.media_rels:
                     self.media_dec_paths[rel] = dst
+                elif rel == hardlink_rel:
+                    self.hardlink_dec_path = dst
                 else:
                     self.dec_paths[rel] = dst
 
             if progress_cb:
-                progress_cb("正在索引联系人、群昵称、会话列表与语音库...")
+                progress_cb("正在索引联系人、会话、语音库与多模态附件...")
             self._build_index()
             self.loaded_at = time.time()
         except Exception:
             self.close()
             raise
+
+    def _build_hardlink_index(self) -> None:
+        self.image_hardlink_by_md5.clear()
+        self.video_hardlink_by_md5.clear()
+        self.file_hardlink_by_md5.clear()
+        self.indexed_image_count = 0
+        self.indexed_video_count = 0
+        self.indexed_file_count = 0
+
+        if not self.hardlink_dec_path or not os.path.isfile(self.hardlink_dec_path):
+            return
+        hc = sqlite3.connect(f"file:{self.hardlink_dec_path}?mode=ro", uri=True)
+        try:
+            dir2id = {
+                int(rid): str(u)
+                for rid, u in hc.execute("SELECT rowid, username FROM dir2id")
+                if u
+            }
+            # 1. 图片 hardlink（attach/<d1>/<d2>/Img/<file_name>）
+            try:
+                for md5, fn, d1_id, d2_id in hc.execute(
+                    "SELECT md5, file_name, dir1, dir2 FROM image_hardlink_info_v4"
+                ):
+                    if not md5 or not fn:
+                        continue
+                    d1, d2 = dir2id.get(d1_id, ""), dir2id.get(d2_id, "")
+                    if d1 and d2:
+                        p = os.path.join(self.msg_media_dir, "attach", d1, d2, "Img", fn)
+                        if os.path.isfile(p):
+                            self.image_hardlink_by_md5.setdefault(md5.lower(), []).append(p)
+                            self.indexed_image_count += 1
+            except sqlite3.Error:
+                pass
+
+            # 2. 视频 hardlink（video/<d1>/<file_name>）
+            try:
+                for md5, fn, d1_id in hc.execute(
+                    "SELECT md5, file_name, dir1 FROM video_hardlink_info_v4"
+                ):
+                    if not md5 or not fn:
+                        continue
+                    d1 = dir2id.get(d1_id, "")
+                    if d1:
+                        p = os.path.join(self.msg_media_dir, "video", d1, fn)
+                        if os.path.isfile(p):
+                            self.video_hardlink_by_md5.setdefault(md5.lower(), []).append(p)
+                            self.indexed_video_count += 1
+            except sqlite3.Error:
+                pass
+
+            # 3. 文件 hardlink（file/<d1>/<file_name>）
+            try:
+                for md5, fn, d1_id in hc.execute(
+                    "SELECT md5, file_name, dir1 FROM file_hardlink_info_v4"
+                ):
+                    if not md5 or not fn:
+                        continue
+                    d1 = dir2id.get(d1_id, "")
+                    if d1:
+                        p = os.path.join(self.msg_media_dir, "file", d1, fn)
+                        if os.path.isfile(p):
+                            self.file_hardlink_by_md5[md5.lower()] = p
+                            self.indexed_file_count += 1
+            except sqlite3.Error:
+                pass
+        finally:
+            hc.close()
 
     def _build_index(self) -> None:
         self.contacts.clear()
@@ -724,7 +851,6 @@ class WeChatDataSession:
                 }
                 self.name_map[u] = remark or nick or u
 
-            # 补充陌生人表（避免已删好友或陌生人会话漏映射）
             try:
                 for r in c_conn.execute("SELECT username, remark, nick_name, alias, local_type FROM stranger"):
                     u = r["username"] or ""
@@ -743,7 +869,6 @@ class WeChatDataSession:
             except sqlite3.Error:
                 pass
 
-            # 解析群聊自定义群昵称（chat_room.ext_buffer）
             try:
                 for r in c_conn.execute(
                     "SELECT username, ext_buffer FROM chat_room WHERE ext_buffer IS NOT NULL"
@@ -775,7 +900,6 @@ class WeChatDataSession:
         finally:
             s_conn.close()
 
-        # 补充各消息分片中的 Name2Id，确保已删联系人或历史会话的 Msg_<md5> 也能被完整识别
         for rel in self.msg_rels:
             mc = sqlite3.connect(f"file:{self.dec_paths[rel]}?mode=ro", uri=True)
             try:
@@ -794,7 +918,7 @@ class WeChatDataSession:
             if u
         }
 
-        stats_acc: Dict[str, List[int]] = {}  # username -> [count, min_ts, max_ts]
+        stats_acc: Dict[str, List[int]] = {}
         for rel in self.msg_rels:
             mc = sqlite3.connect(f"file:{self.dec_paths[rel]}?mode=ro", uri=True)
             try:
@@ -824,7 +948,7 @@ class WeChatDataSession:
             finally:
                 mc.close()
 
-        # 轻量索引 media_*.db 语音元信息（不将 BLOB 加载进内存）
+        # 1. 语音库轻量索引
         for _rel, mpath in self.media_dec_paths.items():
             vc = sqlite3.connect(f"file:{mpath}?mode=ro", uri=True)
             try:
@@ -846,6 +970,21 @@ class WeChatDataSession:
                 pass
             finally:
                 vc.close()
+
+        # 2. hardlink.db（图片/视频/文件磁盘索引）
+        self._build_hardlink_index()
+
+        # 3. 派生并验证微信 4.x V2 图片 AES/XOR 密钥（0.03s，无需额外扫描内存）
+        attach_root = os.path.join(self.msg_media_dir, "attach")
+        samples = _sample_v2_dats(attach_root, limit=3)
+        img_keys = derive_v2_image_keys(self.self_wxid, sample_v2_dats=samples)
+        if img_keys is not None:
+            self.image_aes_key, self.image_xor_key = img_keys
+            self.image_key_ready = True
+        else:
+            self.image_aes_key = None
+            self.image_xor_key = None
+            self.image_key_ready = False
 
         def _fmt_d(ts: int) -> str:
             if not ts or ts <= 0:
@@ -899,6 +1038,132 @@ class WeChatDataSession:
         if chat_username and local_id and (chat_username, local_id) in self.voice_db_by_chat_local:
             return True
         return False
+
+    def resolve_image_candidates(
+        self,
+        chat_md5: str,
+        msg: RawMessage,
+        xml_md5: str = "",
+        prefer_hd: bool = True,
+    ) -> List[Tuple[str, bool]]:
+        """解析图片消息在本地磁盘的候选 .dat 文件列表 [(路径, 是否缩略图)]，按优先级排序。"""
+        ym = _ts_to_ym(msg.create_time)
+        img_dir = os.path.join(self.msg_media_dir, "attach", chat_md5, ym, "Img") if (chat_md5 and ym) else ""
+        pb_stem = extract_protobuf_nested_str(msg.packed_info_data, (3, 4))
+
+        cands: List[Tuple[str, bool]] = []
+        seen = set()
+
+        def _add(p: str, is_thumb: bool) -> None:
+            norm = os.path.normcase(p)
+            if norm not in seen and os.path.isfile(p):
+                seen.add(norm)
+                cands.append((p, is_thumb))
+
+        suffix_order = (
+            (("_h.dat", False), (".dat", False), ("_c.dat", False), ("_t.dat", True))
+            if prefer_hd
+            else (("_t.dat", True), (".dat", False), ("_h.dat", False))
+        )
+
+        # 1. packed_info_data (3, 4) 磁盘哈希（本机实测命中率 >99.8%）
+        if img_dir and pb_stem:
+            for suf, is_t in suffix_order:
+                _add(os.path.join(img_dir, pb_stem + suf), is_t)
+
+        # 2. hardlink.db（原图/高清）
+        if xml_md5:
+            hl_paths = self.image_hardlink_by_md5.get(xml_md5.lower(), [])
+            hl_sorted = sorted(
+                hl_paths,
+                key=lambda p: (0 if p.endswith("_h.dat") else (2 if p.endswith("_t.dat") else 1)),
+                reverse=not prefer_hd,
+            )
+            for p in hl_sorted:
+                _add(p, p.endswith("_t.dat"))
+
+        # 3. xml_md5 直接拼路径
+        if img_dir and xml_md5:
+            for suf, is_t in suffix_order:
+                _add(os.path.join(img_dir, xml_md5.lower() + suf), is_t)
+
+        # 4. 兜底 <local_id>_<create_time>[_t].dat
+        if img_dir and msg.local_id and msg.create_time:
+            base_lt = f"{msg.local_id}_{msg.create_time}"
+            order_lt = ((".dat", False), ("_t.dat", True)) if prefer_hd else (("_t.dat", True), (".dat", False))
+            for suf, is_t in order_lt:
+                _add(os.path.join(img_dir, base_lt + suf), is_t)
+
+        return cands
+
+    def resolve_video_source(
+        self,
+        msg: RawMessage,
+        xml_md5: str = "",
+        raw_md5: str = "",
+    ) -> Tuple[Optional[str], bool]:
+        """解析视频消息本地文件，优先返回 (.mp4, False)，未下载原视频时回落 (_thumb.jpg, True)。"""
+        ym = _ts_to_ym(msg.create_time)
+        vdir = os.path.join(self.msg_media_dir, "video", ym) if ym else ""
+        pb_stem = extract_protobuf_nested_str(msg.packed_info_data, (4, 8))
+
+        # 1. 优先找已下载的明文 MP4
+        if vdir and pb_stem:
+            p = os.path.join(vdir, pb_stem + ".mp4")
+            if os.path.isfile(p):
+                return p, False
+        for md5 in (raw_md5, xml_md5):
+            if not md5:
+                continue
+            for p in self.video_hardlink_by_md5.get(md5.lower(), []):
+                if p.lower().endswith(".mp4") and os.path.isfile(p):
+                    return p, False
+            if vdir:
+                p = os.path.join(vdir, md5.lower() + ".mp4")
+                if os.path.isfile(p):
+                    return p, False
+
+        # 2. 原视频未下载时回落封面缩略图
+        if vdir and pb_stem:
+            p = os.path.join(vdir, pb_stem + "_thumb.jpg")
+            if os.path.isfile(p):
+                return p, True
+        for md5 in (xml_md5, raw_md5):
+            if not md5:
+                continue
+            for p in self.video_hardlink_by_md5.get(md5.lower(), []):
+                if p.lower().endswith(".jpg") and os.path.isfile(p):
+                    return p, True
+            if vdir:
+                p = os.path.join(vdir, md5.lower() + "_thumb.jpg")
+                if os.path.isfile(p):
+                    return p, True
+        return None, False
+
+    def resolve_file_source(
+        self,
+        msg: RawMessage,
+        xml_md5: str = "",
+        xml_title: str = "",
+    ) -> Optional[str]:
+        """解析文件消息本地明文文件：hardlink.db > packed_info(7,1,2) > XML title。"""
+        if xml_md5:
+            p = self.file_hardlink_by_md5.get(xml_md5.lower())
+            if p and os.path.isfile(p):
+                return p
+        ym = _ts_to_ym(msg.create_time)
+        fdir = os.path.join(self.msg_media_dir, "file", ym) if ym else ""
+        if fdir:
+            pb_name = extract_protobuf_nested_str(msg.packed_info_data, (7, 1, 2))
+            if pb_name:
+                p = os.path.join(fdir, pb_name)
+                if os.path.isfile(p):
+                    return p
+            if xml_title:
+                p = os.path.join(fdir, xml_title)
+                if os.path.isfile(p):
+                    return p
+        return None
 
     def open_voice_reader(self) -> VoiceBlobReader:
         return VoiceBlobReader(self)

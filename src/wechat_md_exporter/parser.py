@@ -3,7 +3,7 @@
 支持 zstd 解压以及微信 4.x 全部常见消息类型（文本、引用回复、图片、语音及内置转文字、
 视频、动画表情、文件、链接卡片、合并转发、笔记、转账、红包、拍一拍、接龙、群公告、
 位置、音视频通话、小程序、视频号、视频号直播、音乐、名片、系统与撤回提示等），
-确保导出的 Markdown 无原始 XML / 内联标签残留。
+并支持统一的相对路径多模态附件链接注入（voice/、image/、video/、file/）。
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 import html
 import re
 import xml.etree.ElementTree as ET
-from typing import Dict, Iterator, Optional, Tuple
+from typing import Dict, Iterator, Optional, Sequence, Tuple
 
 try:
     import zstandard
@@ -22,6 +22,9 @@ except ImportError:
 _CTRL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _GROUP_PREFIX_RE = re.compile(r"^([a-zA-Z0-9_@.-]+):\n", re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_MD5_ATTR_RE = re.compile(r'\bmd5="([0-9a-fA-F]{32})"')
+_RAW_MD5_ATTR_RE = re.compile(r'\brawmd5="([0-9a-fA-F]{32})"')
+_MD5_TAG_RE = re.compile(r"<md5>([0-9a-fA-F]{32})</md5>", re.IGNORECASE)
 
 PAY_SUBTYPES = {
     "1": "发起转账",
@@ -35,19 +38,10 @@ PAY_SUBTYPES = {
 
 
 def iter_protobuf_fields(data: bytes) -> Iterator[Tuple[int, int, object]]:
-    """零依赖、边界安全的 Protobuf wire-format 字段迭代器。
-
-    产出 (field_number, wire_type, value)：
-      - wire_type == 0: varint (int)
-      - wire_type == 2: length-delimited (bytes)
-      - wire_type == 1: 64-bit (bytes)
-      - wire_type == 5: 32-bit (bytes)
-    遇到截断或非法 wire_type 时安全终止。
-    """
+    """零依赖、边界安全的 Protobuf wire-format 字段迭代器。"""
     pos = 0
     n = len(data)
     while pos < n:
-        # Read tag varint
         tag = 0
         shift = 0
         while pos < n:
@@ -112,6 +106,35 @@ def iter_protobuf_fields(data: bytes) -> Iterator[Tuple[int, int, object]]:
             pos += 8
         else:
             return
+
+
+def extract_protobuf_nested_str(data: Optional[bytes], path: Sequence[int]) -> str:
+    """按嵌套字段号路径提取 Protobuf UTF-8 字符串（统一服务于语音/图片/视频/文件）。
+
+    微信 4.x packed_info_data 已知路径：
+      - (5, 2)    : 语音内置转文字
+      - (3, 4)    : 图片磁盘 32 位哈希主干（attach/<chat_md5>/<YYYY-MM>/Img/<stem>*.dat）
+      - (4, 8)    : 视频磁盘 32 位哈希主干（video/<YYYY-MM>/<stem>.mp4）
+      - (7, 1, 2) : 文件磁盘实际文件名（file/<YYYY-MM>/<name>）
+    """
+    if not data or not path:
+        return ""
+    cur: Optional[bytes] = bytes(data) if not isinstance(data, bytes) else data
+    for depth, target_field in enumerate(path):
+        found: Optional[bytes] = None
+        for fnum, wtype, val in iter_protobuf_fields(cur):
+            if fnum == target_field and wtype == 2 and isinstance(val, bytes) and val:
+                found = val
+                break
+        if found is None:
+            return ""
+        if depth == len(path) - 1:
+            try:
+                return _CTRL_XML_RE.sub("", found.decode("utf-8")).strip()
+            except UnicodeDecodeError:
+                return ""
+        cur = found
+    return ""
 
 
 def decode_blob(raw) -> str:
@@ -197,26 +220,41 @@ def _resolve_pat_template(tpl: str, name_map: Dict[str, str], self_wxid: str) ->
     return one_line(strip_inline_tags(out))
 
 
+def extract_media_xml_meta(local_type: int, raw_content, raw_compress) -> dict:
+    """快速从消息 XML 提取多模态定位所需元信息（md5 / raw_md5 / title）。"""
+    text = decode_blob(raw_content)
+    if not text.strip() and raw_compress:
+        text = decode_blob(raw_compress)
+    if not text:
+        return {}
+    low = local_type & 0xFFFFFFFF
+    high = local_type >> 32
+    meta: Dict[str, str] = {}
+    if low in (3, 43):
+        m = _MD5_ATTR_RE.search(text)
+        if m:
+            meta["md5"] = m.group(1).lower()
+        mr = _RAW_MD5_ATTR_RE.search(text)
+        if mr:
+            meta["raw_md5"] = mr.group(1).lower()
+    elif low == 49 and high in (6, 74, 0):
+        m = _MD5_TAG_RE.search(text)
+        if m:
+            meta["md5"] = m.group(1).lower()
+        title = _re_tag(text, "title")
+        if title:
+            meta["title"] = title
+    return meta
+
+
 def extract_voice_transcript(
     packed_info: Optional[bytes], xml_root: Optional[ET.Element] = None, xml_text: str = ""
 ) -> str:
     """提取微信本地已缓存的语音转文字内容（优先 packed_info_data，其次 XML transtext）。"""
-    # 1. WeChat 4.x 原生转文字：packed_info_data Protobuf field 5 -> field 2
-    if packed_info:
-        raw = bytes(packed_info) if not isinstance(packed_info, bytes) else packed_info
-        for fnum, wtype, val in iter_protobuf_fields(raw):
-            if fnum == 5 and wtype == 2 and isinstance(val, bytes):
-                for sfnum, swtype, sval in iter_protobuf_fields(val):
-                    if sfnum == 2 and swtype == 2 and isinstance(sval, bytes) and sval:
-                        try:
-                            cand = sval.decode("utf-8")
-                        except UnicodeDecodeError:
-                            continue
-                        cleaned = one_line(_CTRL_XML_RE.sub("", cand))
-                        if cleaned:
-                            return cleaned
+    cand = extract_protobuf_nested_str(packed_info, (5, 2))
+    if cand:
+        return one_line(cand)
 
-    # 2. 兼容历史/迁移语音消息的 XML transtext 属性
     if xml_root is not None:
         vm = xml_root.find(".//voicemsg")
         if vm is not None:
@@ -245,7 +283,6 @@ def _should_strip_group_prefix(
         if prefix == known_sender_wxid:
             return True
         if self_wxid and known_sender_wxid == self_wxid:
-            # 自己发出的群消息不会带发送者前缀（除非恰好与自身 wxid 相同）
             return False
     if prefix in name_map or prefix.startswith("wxid_") or "@" in prefix:
         return True
@@ -301,16 +338,19 @@ def parse_message_content(
     *,
     known_sender_wxid: str = "",
     packed_info: Optional[bytes] = None,
+    media_link: Optional[str] = None,
+    media_is_thumb: bool = False,
     voice_link: Optional[str] = None,
 ) -> Tuple[str, str, Optional[str]]:
     """解析单条微信消息，返回 (规范化文本, 分类标签, 群聊前缀 sender_wxid 或 None)。
 
     分类标签：
       - "text"   普通文本 / 引用回复 / 接龙 / 群公告 / 带转文字语音 / 文本卡片
-      - "media"  纯占位媒体（图片/表情/无链接纯语音/视频），同块连发时可折叠为 ×N
-      - "card"   结构化卡片或带外部文件链接的媒体（含已导出音频链接的语音）
+      - "media"  纯占位媒体（无外部链接的图片/表情/纯语音/视频），同块连发时可折叠为 ×N
+      - "card"   结构化卡片或带本地导出链接的多模态媒体（不会被折叠为 ×N 或过滤）
       - "system" 系统提示 / 撤回 / 拍一拍
     """
+    link = media_link or voice_link
     text = decode_blob(raw_content)
     if not text.strip() and raw_compress:
         text = decode_blob(raw_compress)
@@ -335,6 +375,9 @@ def parse_message_content(
         return (cleaned if cleaned else "[空消息]"), "text", prefix_sender
 
     if low == 3:
+        if link:
+            alt = "图片缩略图" if media_is_thumb else "图片"
+            return f"![{alt}]({link})", "card", prefix_sender
         return "[图片]", "media", prefix_sender
 
     if low == 34:
@@ -354,10 +397,10 @@ def parse_message_content(
             label = "语音"
 
         transcript = extract_voice_transcript(packed_info, root, text)
-        base = f"[{label}]({voice_link})" if voice_link else f"[{label}]"
+        base = f"[{label}]({link})" if link else f"[{label}]"
         if transcript:
             return f"{base} {transcript}", "text", prefix_sender
-        if voice_link:
+        if link:
             return base, "card", prefix_sender
         return base, "media", prefix_sender
 
@@ -380,7 +423,12 @@ def parse_message_content(
                     sec = int(vm.attrib.get("playlength", "0"))
                 except ValueError:
                     sec = 0
-        return (f'[视频 {sec}"]' if sec > 0 else "[视频]"), "media", prefix_sender
+        label = f'视频 {sec}"' if sec > 0 else "视频"
+        if link:
+            if media_is_thumb:
+                return f"![{label} 封面]({link})", "card", prefix_sender
+            return f"[{label}]({link})", "card", prefix_sender
+        return f"[{label}]", "media", prefix_sender
 
     if low in (47, 11000):
         return "[表情]", "media", prefix_sender
@@ -489,7 +537,11 @@ def parse_message_content(
                     totallen = int(tl)
             sz_str = _human_size(totallen)
             fname = one_line(title, 80) or "未命名文件"
-            return (f"[文件: {fname} ({sz_str})]" if sz_str else f"[文件: {fname}]"), "card", prefix_sender
+            safe_fname = fname.replace("[", "【").replace("]", "】")
+            label = f"文件: {safe_fname} ({sz_str})" if sz_str else f"文件: {safe_fname}"
+            if link:
+                return f"[{label}]({link})", "card", prefix_sender
+            return f"[{label}]", "card", prefix_sender
 
         if atype == "87" or high == 87:
             notice = ""

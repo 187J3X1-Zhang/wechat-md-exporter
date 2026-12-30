@@ -4,7 +4,7 @@
   wechat-md-exporter                        # 默认启动离线本地 Web UI
   wechat-md-exporter gui [--port 8765]      # 启动 Web UI（可指定端口/不自动打开浏览器）
   wechat-md-exporter list [--scope private] # 列出本机微信 4.x 会话、消息数与时间跨度
-  wechat-md-exporter export [options]       # 按指定会话与时间跨度导出（支持可选语音音频解码）
+  wechat-md-exporter export [options]       # 按指定会话与时间跨度导出（可选导出语音/图片/视频/文件）
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import List, Optional
 
 from . import __app_name__, __version__
 from .exporter import ExportOptions, export_chats, filter_chats
-from .media import MediaExportOptions
+from .media import MODALITY_LABELS_ZH, SUPPORTED_MODALITIES, MediaExportOptions
 from .server import start_web_server
 from .wechat4 import WeChatDataSession
 
@@ -42,8 +42,15 @@ def _cmd_list(args: argparse.Namespace) -> int:
         )
         if args.limit and args.limit > 0:
             chats = chats[: args.limit]
-        voice_info = f" | 已索引语音: {sess.voice_count:,} 条" if sess.voice_db_ready else ""
-        print(f"账号: {sess.self_nick} ({sess.self_wxid}) | 匹配会话: {len(chats)} 个{voice_info}\n")
+        meta_parts = []
+        if sess.voice_db_ready:
+            meta_parts.append(f"语音 {sess.voice_count:,}")
+        if sess.image_key_ready:
+            meta_parts.append("图片 V2 密钥就绪")
+        if sess.indexed_file_count:
+            meta_parts.append(f"文件索引 {sess.indexed_file_count:,}")
+        extra = f" | {' · '.join(meta_parts)}" if meta_parts else ""
+        print(f"账号: {sess.self_nick} ({sess.self_wxid}) | 匹配会话: {len(chats)} 个{extra}\n")
         print(f"{'#':>4}  {'类型':<6}  {'消息数':>8}  {'时间跨度':<23}  {'会话名称'}  (username)")
         print("-" * 88)
         cat_zh = {"private": "私聊", "group": "群聊", "openim": "企微", "system": "系统"}
@@ -72,6 +79,17 @@ def _cmd_export(args: argparse.Namespace) -> int:
             print("未找到符合条件的会话。", file=sys.stderr)
             return 1
 
+        export_all = bool(args.export_all_media)
+        media_opts = MediaExportOptions(
+            voice=export_all or bool(args.export_voice),
+            voice_format=args.voice_format,
+            image=export_all or bool(args.export_image),
+            image_prefer_hd=not bool(args.image_thumb_only),
+            video=export_all or bool(args.export_video),
+            file=export_all or bool(args.export_file),
+            max_file_mb=float(args.max_file_mb),
+        )
+
         preset = args.recent or "all"
         opts = ExportOptions(
             out_dir=args.out_dir,
@@ -83,10 +101,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             min_kb=args.min_kb,
             generate_index=not args.no_index,
             merge_single_file=args.merge_single,
-            media=MediaExportOptions(
-                voice=bool(args.export_voice),
-                voice_format=args.voice_format,
-            ),
+            media=media_opts,
         )
 
         def _prog(done: int, total: int, name: str) -> None:
@@ -100,14 +115,20 @@ def _cmd_export(args: argparse.Namespace) -> int:
         print(f"  原始消息数    : {res['raw_messages']:,}")
         print(f"  压缩发言块    : {res['blocks']:,} (用户名重复 -{res['username_reduction_pct']}%)")
         print(f"  保留时间戳    : {res['timestamps_emitted']:,} (时间戳重复 -{res['timestamp_reduction_pct']}%)")
-        if args.export_voice:
-            fmts = "/".join(f.upper() for f in res["voice_formats"]) or args.voice_format.upper()
-            print(
-                f"  导出语音音频  : {res['exported_voices']:,} 条"
-                f" ({res['voice_bytes'] / 1024 / 1024:.2f} MB, 格式 {fmts}"
-                + (f", 失败 {res['voice_failed']}" if res["voice_failed"] else "")
-                + ")"
-            )
+        if media_opts.any_enabled:
+            mstats = res.get("media_stats", {})
+            for m in SUPPORTED_MODALITIES:
+                if getattr(media_opts, m, False):
+                    ms = mstats.get(m, {})
+                    cnt = ms.get("count", 0)
+                    mb = ms.get("bytes", 0) / 1024 / 1024
+                    fail = ms.get("failed", 0)
+                    extra = ""
+                    if m == "voice" and res.get("voice_formats"):
+                        extra = f", 格式 {'/'.join(f.upper() for f in res['voice_formats'])}"
+                    if fail:
+                        extra += f", 失败 {fail}"
+                    print(f"  导出{MODALITY_LABELS_ZH[m]:<6}  : {cnt:,} 项 ({mb:.2f} MB{extra})")
         print(f"  总输出大小    : {res['total_bytes'] / 1024 / 1024:.2f} MB")
         print(f"  输出目录      : {res['out_dir']}")
         if res["index_path"]:
@@ -120,7 +141,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="WeChatMDExporter",
-        description=f"{__app_name__} v{__version__} — 电脑版微信 4.x 聊天记录与多模态语音导出工具（无参数默认启动图形界面）",
+        description=f"{__app_name__} v{__version__} — 电脑版微信 4.x 聊天记录与全模态（语音/图片/视频/文件）导出工具（无参数默认启动图形界面）",
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -143,7 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.set_defaults(func=_cmd_list)
 
     # export
-    p_exp = sub.add_parser("export", help="按指定会话与时间跨度导出为压缩 Markdown（可选导出语音音频）")
+    p_exp = sub.add_parser("export", help="按指定会话与时间跨度导出为压缩 Markdown（可选导出语音/图片/视频/文件）")
     p_exp.add_argument("--db-dir", default=None, help="手动指定 db_storage 目录")
     p_exp.add_argument("--out-dir", default="./wechat_exports", help="输出目录（默认 ./wechat_exports）")
     p_exp.add_argument("--scope", choices=("private", "group", "all"), default="private", help="默认导出范围")
@@ -158,17 +179,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--min-kb", type=float, default=0.0, help="跳过小于指定 KB 的 Markdown 文件")
     p_exp.add_argument("--no-index", action="store_true", help="不生成 INDEX.md")
     p_exp.add_argument("--merge-single", action="store_true", help="将所选会话合并导出为单个 .md 文件")
-    p_exp.add_argument(
-        "--export-voice",
-        action="store_true",
-        help="解码并导出语音消息到 voice/ 子目录（同时在 Markdown 中生成音频相对链接）",
-    )
+    # 多模态附件开关
+    p_exp.add_argument("--export-all-media", action="store_true", help="一键开启语音、图片、视频、文件全模态导出")
+    p_exp.add_argument("--export-voice", action="store_true", help="解码并导出语音消息到 voice/ 子目录")
     p_exp.add_argument(
         "--voice-format",
         choices=("wav", "mp3"),
         default="wav",
         help="语音导出音频格式（默认 wav；选择 mp3 需系统已安装 ffmpeg，否则自动回落 wav）",
     )
+    p_exp.add_argument("--export-image", action="store_true", help="解密并导出图片到 image/ 子目录（支持 V2/V1/XOR/WXGF）")
+    p_exp.add_argument("--image-thumb-only", action="store_true", help="图片导出优先使用缩略图以减小输出体积")
+    p_exp.add_argument("--export-video", action="store_true", help="导出本地已下载的视频（未下载时导出封面）到 video/ 子目录")
+    p_exp.add_argument("--export-file", action="store_true", help="导出本地已下载的文件附件到 file/ 子目录")
+    p_exp.add_argument("--max-file-mb", type=float, default=100.0, help="单文件附件导出体积上限（MB，默认 100，0 为不限）")
     p_exp.set_defaults(func=_cmd_export)
 
     return parser

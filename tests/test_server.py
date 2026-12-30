@@ -36,8 +36,8 @@ def test_cli_help_and_version_under_cp1252():
     )
     assert r_exp.returncode == 0
     exp_out = r_exp.stdout.decode("utf-8", "replace")
-    assert "--export-voice" in exp_out
-    assert "--voice-format" in exp_out
+    for flag in ("--export-all-media", "--export-voice", "--voice-format", "--export-image", "--export-video", "--export-file", "--max-file-mb"):
+        assert flag in exp_out
 
     r_ver = subprocess.run(
         [sys.executable, "-m", "wechat_md_exporter", "--version"],
@@ -79,7 +79,7 @@ def test_server_auth_html_and_status(tmp_path):
         assert __version__ in html
         assert "WeChat MD Exporter" in html
         assert "旧版 Markdown 压缩" not in html
-        assert "导出语音音频" in html
+        assert "wxExportImage" in html and "wxExportVideo" in html and "wxExportFile" in html
 
         # 2. 无 Token 请求 API 被 403 拒绝（防跨站请求）
         try:
@@ -97,6 +97,7 @@ def test_server_auth_html_and_status(tmp_path):
         assert "silk_decoder_available" in info
         assert "ffmpeg_available" in info
         assert "voice_db_ready" in info
+        assert "image_key_ready" in info
 
         # 4. 已移除的旧版接口返回 404
         try:

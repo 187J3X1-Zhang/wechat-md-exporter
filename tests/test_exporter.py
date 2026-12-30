@@ -1,9 +1,10 @@
-"""导出服务、日期预设、过滤、群昵称解析与多模态语音目录导出单元测试（无需真实微信数据库）。"""
+"""导出服务、日期预设、过滤、群昵称解析与全模态（语音/图片/视频/文件）导出单元测试。"""
 
 import datetime
 import math
 import os
 import struct
+
 import pysilk
 import pytest
 
@@ -39,9 +40,9 @@ class _FakeVoiceReader:
 
 
 class FakeSession:
-    """模拟 WeChatDataSession 用于端到端文本与多模态语音导出测试。"""
+    """模拟 WeChatDataSession 用于端到端文本与全模态（语音/图片/视频/文件）导出测试。"""
 
-    def __init__(self):
+    def __init__(self, tmp_media_root=None):
         self.self_wxid = "wxid_me"
         self.self_nick = "测试账号"
         self.contacts = {
@@ -59,8 +60,8 @@ class FakeSession:
         }
         self.room_member_nicks = {
             "100@chatroom": {
-                "wxid_bob": "后端-老博",  # 无好友备注时，群聊应优先显示群昵称
-                "wxid_alice": "Alice群名",  # 有好友备注 Alice 时，仍优先显示备注
+                "wxid_bob": "后端-老博",
+                "wxid_alice": "Alice群名",
             }
         }
         self.chats = {
@@ -73,14 +74,34 @@ class FakeSession:
         self._voice_blobs = {9001: silk_blob, 9002: silk_blob}
         self.voice_db_ready = True
         self.voice_count = len(self._voice_blobs)
+        self.image_aes_key = None
+        self.image_xor_key = None
+        self.image_key_ready = True
+
+        self._img_files = {}
+        self._vid_files = {}
+        self._att_files = {}
+        if tmp_media_root is not None:
+            p_img = tmp_media_root / "sample_img.dat"
+            p_img.write_bytes(bytes(b ^ 0x5A for b in (b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"J" * 300 + b"\xff\xd9")))
+            p_vid = tmp_media_root / "sample_vid.mp4"
+            p_vid.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"V" * 200)
+            p_pdf = tmp_media_root / "report.pdf"
+            p_pdf.write_bytes(b"%PDF-1.7\n" + b"P" * 500)
+            self._img_files[9011] = [(str(p_img), False)]
+            self._vid_files[9012] = (str(p_vid), False)
+            self._att_files[9013] = str(p_pdf)
 
         alice_msgs = [
             RawMessage(i + 1, 1000 + i, 1, "wxid_alice" if i % 2 == 0 else "wxid_me", base_ts + i * 30, f"这是第 {i} 条较长的测试聊天消息内容，用来撑大体积以便验证过滤。", None)
             for i in range(60)
         ]
-        alice_msgs.append(
-            RawMessage(61, 9001, 34, "wxid_alice", base_ts + 2000, '<msg><voicemsg voicelength="5200" transtext="语音转文字测试"/></msg>', None)
-        )
+        alice_msgs.extend([
+            RawMessage(61, 9001, 34, "wxid_alice", base_ts + 2000, '<msg><voicemsg voicelength="5200" transtext="语音转文字测试"/></msg>', None),
+            RawMessage(62, 9011, 3, "wxid_alice", base_ts + 2010, '<msg><img md5="11111111111111111111111111111111"/></msg>', None),
+            RawMessage(63, 9012, 43, "wxid_alice", base_ts + 2020, '<msg><videomsg playlength="12" md5="22222222222222222222222222222222"/></msg>', None),
+            RawMessage(64, 9013, (6 << 32) | 49, "wxid_alice", base_ts + 2030, '<msg><appmsg><title>季度报告.pdf</title><type>6</type><appattach><totallen>509</totallen></appattach><md5>33333333333333333333333333333333</md5></appmsg></msg>', None),
+        ])
         self._msgs = {
             "wxid_alice": alice_msgs,
             "wxid_short": [
@@ -113,6 +134,15 @@ class FakeSession:
 
     def open_voice_reader(self):
         return _FakeVoiceReader(self._voice_blobs)
+
+    def resolve_image_candidates(self, chat_md5, msg, xml_md5="", prefer_hd=True):
+        return self._img_files.get(msg.server_id, [])
+
+    def resolve_video_source(self, msg, xml_md5="", raw_md5=""):
+        return self._vid_files.get(msg.server_id, (None, False))
+
+    def resolve_file_source(self, msg, xml_md5="", xml_title=""):
+        return self._att_files.get(msg.server_id)
 
     def fetch_raw_messages(self, username, since_ts=None, until_ts=None):
         rows = self._msgs.get(username, [])
@@ -163,73 +193,84 @@ def test_export_text_only_with_min_kb_and_index(tmp_path):
     assert os.path.isfile(tmp_path / "私聊" / "Alice.md")
     assert not (tmp_path / "私聊" / "短聊.md").exists()
     assert os.path.isfile(tmp_path / "INDEX.md")
-    # 纯文本模式仍会自动提取微信内置转文字
     alice_md = (tmp_path / "私聊" / "Alice.md").read_text(encoding="utf-8")
     assert '[语音 5"] 语音转文字测试' in alice_md
 
 
-def test_export_voice_bundle_layout_and_min_kb_cleanup(tmp_path):
-    sess = FakeSession()
+def test_export_all_four_modalities_bundle_and_min_kb_cleanup(tmp_path):
+    src_dir = tmp_path / "src_media"
+    src_dir.mkdir()
+    out_dir = tmp_path / "out"
+    sess = FakeSession(tmp_media_root=src_dir)
     opts = ExportOptions(
-        out_dir=str(tmp_path),
+        out_dir=str(out_dir),
         compression="compact",
-        min_kb=1.0,  # 短聊会被跳过，且不应残留孤立的 voice 文件或目录
+        min_kb=1.0,
         generate_index=True,
-        media=MediaExportOptions(voice=True, voice_format="wav"),
+        media=MediaExportOptions(voice=True, voice_format="wav", image=True, video=True, file=True),
     )
     res = export_chats(sess, ["wxid_alice", "wxid_short"], opts)
     assert res["exported_chats"] == 1
     assert res["skipped_small"] == 1
-    assert res["exported_voices"] == 1
-    assert res["voice_bytes"] > 10000
+    assert res["total_media_files"] == 4
+    assert res["media_stats"]["voice"]["count"] == 1
+    assert res["media_stats"]["image"]["count"] == 1
+    assert res["media_stats"]["video"]["count"] == 1
+    assert res["media_stats"]["file"]["count"] == 1
 
-    alice_bundle = tmp_path / "私聊" / "Alice"
-    alice_md_path = alice_bundle / "Alice.md"
-    voice_dir = alice_bundle / "voice"
-    assert alice_md_path.is_file()
-    assert voice_dir.is_dir()
-    wavs = list(voice_dir.glob("*.wav"))
-    assert len(wavs) == 1
-    alice_md = alice_md_path.read_text(encoding="utf-8")
+    bundle = out_dir / "私聊" / "Alice"
+    assert (bundle / "Alice.md").is_file()
+    wavs = list((bundle / "voice").glob("*.wav"))
+    jpgs = list((bundle / "image").glob("*.jpg"))
+    mp4s = list((bundle / "video").glob("*.mp4"))
+    pdfs = list((bundle / "file").glob("*.pdf"))
+    assert len(wavs) == 1 and len(jpgs) == 1 and len(mp4s) == 1 and len(pdfs) == 1
+
+    alice_md = (bundle / "Alice.md").read_text(encoding="utf-8")
     assert f'[语音 5"](voice/{wavs[0].name}) 语音转文字测试' in alice_md
+    assert f"![图片](image/{jpgs[0].name})" in alice_md
+    assert f'[视频 12"](video/{mp4s[0].name})' in alice_md
+    assert "(file/" in alice_md
 
-    # 被 min_kb 跳过的会话不应留下目录或残留音频
-    assert not (tmp_path / "私聊" / "短聊").exists()
+    # min_kb 跳过短聊，不应留下任何目录或残留语音文件
+    assert not (out_dir / "私聊" / "短聊").exists()
 
-    idx_md = (tmp_path / "INDEX.md").read_text(encoding="utf-8")
+    idx_md = (out_dir / "INDEX.md").read_text(encoding="utf-8")
     assert "%E7%A7%81%E8%81%8A/Alice/Alice.md" in idx_md
-    assert "导出语音" in idx_md
+    assert "导出附件" in idx_md
+    assert "语音 1 / 图片 1 / 视频 1 / 文件 1" in idx_md
 
 
-def test_export_merge_single_with_voice_and_group_nicknames(tmp_path):
-    sess = FakeSession()
+def test_export_merge_single_multimodal_and_preview(tmp_path):
+    src_dir = tmp_path / "src_media"
+    src_dir.mkdir()
+    out_dir = tmp_path / "out"
+    sess = FakeSession(tmp_media_root=src_dir)
     opts = ExportOptions(
-        out_dir=str(tmp_path),
+        out_dir=str(out_dir),
         merge_single_file=True,
-        media=MediaExportOptions(voice=True, voice_format="wav"),
+        media=MediaExportOptions(voice=True, image=True, video=True, file=True),
     )
     res = export_chats(sess, ["wxid_alice", "100@chatroom"], opts)
     assert res["exported_chats"] == 2
-    assert res["exported_voices"] == 1
+    assert res["total_media_files"] == 4
     assert res["merged_file_path"] and os.path.isfile(res["merged_file_path"])
     content = open(res["merged_file_path"], encoding="utf-8").read()
     assert "# Alice" in content and "# 研发群" in content
-    # 群聊中 wxid_bob 优先显示群昵称，wxid_alice 优先显示好友备注
     assert "**后端-老博**" in content
     assert "**Alice**" in content
-    # 合并单文件同级生成 voice/
-    wavs = list((tmp_path / "voice").glob("*.wav"))
-    assert len(wavs) == 1
+    for sub in ("voice", "image", "video", "file"):
+        assert (out_dir / sub).is_dir() and len(list((out_dir / sub).iterdir())) == 1
 
-    # 预览模式不写文件，但展示模拟音频链接与语音统计
     pv = preview_chat(
         sess,
         "wxid_alice",
-        ExportOptions(media=MediaExportOptions(voice=True, voice_format="wav")),
+        ExportOptions(media=MediaExportOptions(voice=True, image=True, video=True, file=True)),
         max_messages=10,
     )
     assert pv["truncated"] is True
-    assert pv["stats"]["raw_messages"] == 61
-    assert pv["stats"]["voice_messages"] == 1
-    assert pv["stats"]["exportable_voices"] == 1
+    assert pv["stats"]["exportable_media"] == {"voice": 1, "image": 1, "video": 1, "file": 1}
     assert "(voice/" in pv["markdown"]
+    assert "(image/" in pv["markdown"]
+    assert "(video/" in pv["markdown"]
+    assert "(file/" in pv["markdown"]

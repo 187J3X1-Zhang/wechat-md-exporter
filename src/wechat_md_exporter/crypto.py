@@ -1,4 +1,4 @@
-"""高性能本地 AES-256-CBC 与 SQLCipher 4 页面加解密/完整性校验模块。
+"""高性能本地 AES（CBC/ECB）与 SQLCipher 4 页面加解密/完整性校验模块。
 
 优先使用 cryptography（若已安装）；在纯标准库或精简打包环境下，自动使用
 Windows 系统自带 CNG（bcrypt.dll）并复用算法/密钥句柄实现硬件 AES-NI 加速，
@@ -51,18 +51,19 @@ if sys.platform == "win32":
     _bcrypt.BCryptCloseAlgorithmProvider.argtypes = [wt.HANDLE, ctypes.c_ulong]
 
 
-class AES256CBCDecryptor:
-    """可复用句柄的 AES-256-CBC 无填充解密器（上下文管理器）。"""
+class _BaseAESDecryptor:
+    """Windows CNG / cryptography 双后端 AES 解密基类。"""
 
-    def __init__(self, key: bytes) -> None:
-        if len(key) != 32:
-            raise ValueError(f"AES-256 key must be 32 bytes, got {len(key)}")
+    def __init__(self, key: bytes, expected_len: int, cng_mode: str) -> None:
+        if len(key) != expected_len:
+            raise ValueError(f"AES key must be {expected_len} bytes, got {len(key)}")
         self._key = key
+        self._cng_mode = cng_mode
         self._h_alg = None
         self._h_key = None
         self._use_crypto = _HAS_CRYPTOGRAPHY
 
-    def __enter__(self) -> "AES256CBCDecryptor":
+    def __enter__(self):
         if not self._use_crypto:
             if sys.platform != "win32":
                 raise RuntimeError("需要安装 cryptography 库（非 Windows 平台无 bcrypt.dll）")
@@ -70,7 +71,7 @@ class AES256CBCDecryptor:
             st = _bcrypt.BCryptOpenAlgorithmProvider(ctypes.byref(h_alg), "AES", None, 0)
             if st != 0:
                 raise RuntimeError(f"BCryptOpenAlgorithmProvider failed: {st:#x}")
-            mode = "ChainingModeCBC\x00".encode("utf-16-le")
+            mode = (self._cng_mode + "\x00").encode("utf-16-le")
             st = _bcrypt.BCryptSetProperty(h_alg, "ChainingMode", mode, len(mode), 0)
             if st != 0:
                 _bcrypt.BCryptCloseAlgorithmProvider(h_alg, 0)
@@ -94,6 +95,13 @@ class AES256CBCDecryptor:
             _bcrypt.BCryptCloseAlgorithmProvider(self._h_alg, 0)
             self._h_alg = None
 
+
+class AES256CBCDecryptor(_BaseAESDecryptor):
+    """可复用句柄的 AES-256-CBC 无填充解密器（用于 SQLCipher 4 数据页）。"""
+
+    def __init__(self, key: bytes) -> None:
+        super().__init__(key, 32, "ChainingModeCBC")
+
     def decrypt(self, iv: bytes, data: bytes) -> bytes:
         if self._use_crypto:
             dec = Cipher(algorithms.AES(self._key), modes.CBC(iv)).decryptor()
@@ -108,6 +116,32 @@ class AES256CBCDecryptor:
         )
         if st != 0:
             raise RuntimeError(f"BCryptDecrypt failed: {st:#x}")
+        return out_buf.raw[:out_len.value]
+
+
+class AES128ECBDecryptor(_BaseAESDecryptor):
+    """可复用句柄的 AES-128-ECB 无填充解密器（用于微信 4.x V1/V2 图片 .dat）。"""
+
+    def __init__(self, key: bytes) -> None:
+        super().__init__(key, 16, "ChainingModeECB")
+
+    def decrypt(self, data: bytes) -> bytes:
+        if not data:
+            return b""
+        if len(data) % 16 != 0:
+            raise ValueError(f"AES-ECB ciphertext length must be multiple of 16, got {len(data)}")
+        if self._use_crypto:
+            dec = Cipher(algorithms.AES(self._key), modes.ECB()).decryptor()
+            return dec.update(data) + dec.finalize()
+        out_buf = ctypes.create_string_buffer(len(data))
+        out_len = ctypes.c_ulong(0)
+        st = _bcrypt.BCryptDecrypt(
+            self._h_key, data, len(data), None,
+            None, 0,
+            out_buf, len(out_buf), ctypes.byref(out_len), 0,
+        )
+        if st != 0:
+            raise RuntimeError(f"BCryptDecrypt ECB failed: {st:#x}")
         return out_buf.raw[:out_len.value]
 
 

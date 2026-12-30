@@ -36,6 +36,9 @@ INDEX.md
 *.mp3
 *.silk
 *.pcm
+*.mp4
+*.dat
+*.wxgf
 *keys*.json
 *passphrase*.json
 *.log
